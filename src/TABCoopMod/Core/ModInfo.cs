@@ -10,12 +10,16 @@ namespace TABCoopMod.Core
     /// </summary>
     public static class ModInfo
     {
-        // LAN-enabled build. The assembly version is kept at 0.1.5.0 on purpose: the installed
+        // LAN-enabled build, rebased on upstream v0.2.11.
+        //
+        // The *assembly* version is deliberately kept at 0.1.5.0: the installed
         // TheyAreBillions.exe.config pins "TABCoopMod, Version=0.1.5.0" in appDomainManagerAssembly,
-        // so bumping it would require rewriting the game config (and would not load otherwise).
-        // Only the advertised/lobby-handshake version string changes, so upstream v0.1.5 hosts and
-        // this LAN build are explicitly rejected instead of silently mismatching protocols.
-        public const string Version = "0.1.5-LAN";
+        // so bumping it would require rewriting the game config (and the mod would not load otherwise).
+        //
+        // Only the advertised version string changes. It is used for the TCP/Steam-P2P handshake and
+        // the "tab_coop_ver" lobby metadata, so this LAN build and any upstream build (including
+        // upstream v0.2.11) are explicitly rejected instead of silently mismatching protocols.
+        public const string Version = "0.2.11-LAN";
         public const string Tag = "v" + Version;
         public const string AssemblyVersion = "0.1.5.0";
 

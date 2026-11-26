@@ -139,6 +139,10 @@ namespace TABCoopMod.Networking
             public CandidateProbeState ActiveCandidate;
             public long LastAnyPacketRecvTs;
             public long LastDataProgressTs;
+            public long ActivatedTs;
+            public long FallbackCooldownUntilTs;
+            public int ConsecutiveDataStalls;
+            public bool CircuitBroken;
             public bool VerifiedBidirectional;
             public bool TxEnabled;
             public bool CutoverSignaled;
@@ -191,6 +195,9 @@ namespace TABCoopMod.Networking
         public Action<IReadOnlyList<DirectEndpointCandidate>, ulong> LocalCandidatesUpdated;
         public Action<byte, bool> PeerDirectCutoverNeeded;
         public Action<byte, List<FallbackMessage>> PeerFallbackTriggered;
+
+        private int _stunRefreshInFlight;
+        private IPEndPoint[] _cachedStunEndpoints;
 
         public ulong SessionToken => _sessionToken;
         public int LocalUdpPort => _localUdpPort;
@@ -354,6 +361,7 @@ namespace TABCoopMod.Networking
                             {
                                 long nowTs = Stopwatch.GetTimestamp();
                                 peer.TxEnabled = true;
+                                peer.ActivatedTs = nowTs;
                                 peer.LastAnyPacketRecvTs = nowTs;
                                 peer.LastDataProgressTs = nowTs;
                                 ModLogger.Info($"[DirectFastPath] Direct Fast-Path ACTIVATED for P{peerPlayerId} via {peer.ActiveCandidate.Candidate} (RTT={peer.ActiveCandidate.SmoothedRttMs:F1}ms)!");
@@ -363,6 +371,58 @@ namespace TABCoopMod.Networking
                 }
             }
             _pumpWake.Set();
+        }
+
+        public void GetTxNextSeqs(byte peerPlayerId, out uint cmdNextSeq, out uint bulkNextSeq)
+        {
+            cmdNextSeq = 1;
+            bulkNextSeq = 1;
+            PeerDirectState peer;
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(peerPlayerId, out peer)) return;
+            }
+            lock (peer.Sync)
+            {
+                cmdNextSeq = peer.CmdTx.NextSeq;
+                bulkNextSeq = peer.BulkTx.NextSeq;
+            }
+        }
+
+        public void SyncRxExpectedSeq(byte peerPlayerId, uint cmdExpectedSeq, uint bulkExpectedSeq)
+        {
+            PeerDirectState peer;
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(peerPlayerId, out peer)) return;
+            }
+            lock (peer.Sync)
+            {
+                AdvanceRxExpectedSeq(peer.CmdRx, cmdExpectedSeq);
+                AdvanceRxExpectedSeq(peer.BulkRx, bulkExpectedSeq);
+            }
+            _pumpWake.Set();
+        }
+
+        private static void AdvanceRxExpectedSeq(ChannelRxState rx, uint targetExpectedSeq)
+        {
+            if (targetExpectedSeq <= rx.ExpectedSeq) return;
+            rx.ExpectedSeq = targetExpectedSeq;
+            rx.SackMask = 0;
+            rx.AssemblingMsg.SetLength(0);
+            rx.IsAssembling = false;
+            if (rx.Buffered.Count > 0)
+            {
+                var stale = new List<uint>();
+                foreach (var seq in rx.Buffered.Keys)
+                {
+                    if (seq < targetExpectedSeq) stale.Add(seq);
+                    else break;
+                }
+                for (int i = 0; i < stale.Count; i++)
+                    rx.Buffered.Remove(stale[i]);
+            }
+            rx.AckDirty = true;
         }
 
         public bool TrySendPacket(byte targetPlayerId, SendChannel channel, PacketType type, byte[] payload)
@@ -599,31 +659,7 @@ namespace TABCoopMod.Networking
             try
             {
                 // 1. Fire STUN requests in parallel from our exact bound UDP socket
-                var stunEndpoints = new List<IPEndPoint>();
-                foreach (string hostPort in StunHosts)
-                {
-                    if (_disposed) return;
-                    try
-                    {
-                        var parts = hostPort.Split(':');
-                        int port = int.Parse(parts[1]);
-                        IPAddress[] ips = Dns.GetHostAddresses(parts[0]);
-                        foreach (var ip in ips)
-                        {
-                            if (ip.AddressFamily == AddressFamily.InterNetwork)
-                            {
-                                stunEndpoints.Add(new IPEndPoint(ip, port));
-                                break;
-                            }
-                        }
-                    }
-                    catch { }
-                }
-
-                foreach (var ep in stunEndpoints)
-                {
-                    SendStunBindingRequest(ep);
-                }
+                SendStunProbesToServers();
 
                 // 2. Best-effort UPnP IGD discovery & port mapping (400ms timeout)
                 if (TryUpnpMapUdpPort(_localUdpPort, out IPAddress extIp) && extIp != null)
@@ -644,17 +680,178 @@ namespace TABCoopMod.Networking
                 NotifyLocalCandidatesUpdated();
         }
 
+        private long _lastStunProbeTs;
+        private IPAddress _lastStunIp;
+        private int _lastStunPort;
+        private long _lastStunPortChangeTs;
+        private int _stunPortChurnCount;
+        private volatile bool _symmetricNatDetected;
+        private ulong _lastCandidateBroadcastHash;
+        private long _lastCandidateBroadcastTs;
+        private int _candidateBroadcastCount;
+
+        private void SendStunProbesToServers(bool respectCooldown = false)
+        {
+            long nowTs = Stopwatch.GetTimestamp();
+            if (respectCooldown && _lastStunProbeTs > 0)
+            {
+                double elapsedMs = (nowTs - _lastStunProbeTs) * 1000.0 / Stopwatch.Frequency;
+                double minIntervalMs = _symmetricNatDetected ? 30000.0 : 8000.0;
+                if (elapsedMs < minIntervalMs)
+                    return;
+            }
+            _lastStunProbeTs = nowTs;
+
+            var stunEndpoints = _cachedStunEndpoints;
+            if (stunEndpoints == null || stunEndpoints.Length == 0)
+            {
+                var list = new List<IPEndPoint>();
+                foreach (string hostPort in StunHosts)
+                {
+                    if (_disposed) return;
+                    try
+                    {
+                        var parts = hostPort.Split(':');
+                        int port = int.Parse(parts[1]);
+                        IPAddress[] ips = Dns.GetHostAddresses(parts[0]);
+                        foreach (var ip in ips)
+                        {
+                            if (ip.AddressFamily == AddressFamily.InterNetwork)
+                            {
+                                list.Add(new IPEndPoint(ip, port));
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                stunEndpoints = list.ToArray();
+                _cachedStunEndpoints = stunEndpoints;
+            }
+
+            for (int i = 0; i < stunEndpoints.Length; i++)
+            {
+                SendStunBindingRequest(stunEndpoints[i]);
+            }
+        }
+
+        /// <summary>
+        /// Refreshes external STUN NAT bindings (useful when idle in CGNAT lobby or on new peer handshake).
+        /// Rate-limited and guarded against Symmetric NAT multi-STUN port churn.
+        /// </summary>
+        public void RefreshExternalCandidatesAsync()
+        {
+            if (_disposed || _udpSocket == null) return;
+            if (Interlocked.CompareExchange(ref _stunRefreshInFlight, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    SendStunProbesToServers(respectCooldown: true);
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _stunRefreshInFlight, 0);
+                }
+            });
+        }
+
+        public bool HasUnverifiedPeers()
+        {
+            lock (_stateLock)
+            {
+                foreach (var p in _peers.Values)
+                {
+                    if (!p.TxEnabled || !p.VerifiedBidirectional)
+                        return true;
+                }
+                return false;
+            }
+        }
+
         private bool AddExternalCandidate(DirectCandidateKind kind, IPAddress ip, int port)
         {
             if (ip == null || IPAddress.IsLoopback(ip) || port <= 0 || port > 65535) return false;
 
             bool changed = false;
+            bool logSymNat = false;
+            int prevPort = 0;
             lock (_stateLock)
             {
-                for (int i = 0; i < _localCandidates.Count; i++)
+                if (kind == DirectCandidateKind.StunIPv4)
                 {
-                    if (_localCandidates[i].Address.Equals(ip) && _localCandidates[i].Port == port)
-                        return false;
+                    long nowTs = Stopwatch.GetTimestamp();
+                    if (_lastStunIp != null && _lastStunIp.Equals(ip) && _lastStunPort != port)
+                    {
+                        double secSince = _lastStunPortChangeTs > 0
+                            ? (nowTs - _lastStunPortChangeTs) / (double)Stopwatch.Frequency
+                            : 0.0;
+                        if (secSince <= 30.0)
+                        {
+                            _stunPortChurnCount++;
+                            if (_stunPortChurnCount >= 2 && !_symmetricNatDetected)
+                            {
+                                _symmetricNatDetected = true;
+                                logSymNat = true;
+                                prevPort = _lastStunPort;
+                            }
+                        }
+                        else
+                        {
+                            _stunPortChurnCount = 1;
+                        }
+                        _lastStunPortChangeTs = nowTs;
+                    }
+                    else if (_lastStunIp == null)
+                    {
+                        _lastStunIp = ip;
+                        _lastStunPort = port;
+                        _lastStunPortChangeTs = nowTs;
+                    }
+
+                    // If Symmetric NAT assigns a distinct external port per destination, replacing the prior
+                    // StunIPv4 entry on every reply causes candidate storms across Steam. Keep stable entries.
+                    if (_symmetricNatDetected)
+                    {
+                        bool alreadyHave = false;
+                        for (int i = 0; i < _localCandidates.Count; i++)
+                        {
+                            if (_localCandidates[i].Kind == DirectCandidateKind.StunIPv4 && _localCandidates[i].Address.Equals(ip))
+                            {
+                                alreadyHave = true;
+                                break;
+                            }
+                        }
+                        if (alreadyHave)
+                        {
+                            if (logSymNat)
+                                ModLogger.Info($"[DirectFastPath] Symmetric NAT port variance detected (IP={ip}, ports={prevPort}/{port}); suppressing STUN candidate churn.");
+                            return false;
+                        }
+                    }
+
+                    _lastStunIp = ip;
+                    _lastStunPort = port;
+
+                    // Replace stale StunIPv4 entry for same external IP if CGNAT reassigned external port.
+                    for (int i = _localCandidates.Count - 1; i >= 0; i--)
+                    {
+                        var ex = _localCandidates[i];
+                        if (ex.Kind == DirectCandidateKind.StunIPv4 && ex.Address.Equals(ip))
+                        {
+                            if (ex.Port == port) return false;
+                            _localCandidates.RemoveAt(i);
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < _localCandidates.Count; i++)
+                    {
+                        if (_localCandidates[i].Address.Equals(ip) && _localCandidates[i].Port == port)
+                            return false;
+                    }
                 }
                 _localCandidates.Add(new DirectEndpointCandidate { Kind = kind, Address = ip, Port = port });
                 _localCandidates.Sort((a, b) => GetPriorityScore(a.Kind).CompareTo(GetPriorityScore(b.Kind)));
@@ -666,6 +863,28 @@ namespace TABCoopMod.Networking
         private void NotifyLocalCandidatesUpdated()
         {
             var snap = GetLocalCandidatesSnapshot();
+            ulong hash = 14695981039346656037UL;
+            for (int i = 0; i < snap.Count; i++)
+            {
+                var c = snap[i];
+                hash ^= (ulong)c.Kind; hash *= 1099511628211UL;
+                byte[] addr = c.Address.GetAddressBytes();
+                for (int j = 0; j < addr.Length; j++) { hash ^= addr[j]; hash *= 1099511628211UL; }
+                hash ^= (ulong)(uint)c.Port; hash *= 1099511628211UL;
+            }
+
+            long nowTs = Stopwatch.GetTimestamp();
+            double sinceLastMs = _lastCandidateBroadcastTs > 0
+                ? (nowTs - _lastCandidateBroadcastTs) * 1000.0 / Stopwatch.Frequency
+                : 10000.0;
+            if (hash == _lastCandidateBroadcastHash && sinceLastMs < 15000.0)
+                return;
+            if (_candidateBroadcastCount >= 2 && sinceLastMs < 1500.0)
+                return;
+
+            _lastCandidateBroadcastHash = hash;
+            _lastCandidateBroadcastTs = nowTs;
+            _candidateBroadcastCount++;
             ModLogger.Info($"[DirectFastPath] Updated external candidates ({snap.Count}): {string.Join(", ", snap)}");
             LocalCandidatesUpdated?.Invoke(snap, _sessionToken);
         }
@@ -1031,7 +1250,14 @@ namespace TABCoopMod.Networking
                     bool progBulk = ApplyAckToTx(peer.BulkTx, bulkAck, bulkSack);
                     bool progCmd = ApplyAckToTx(peer.CmdTx, cmdAck, cmdSack);
                     if (progBulk || progCmd)
+                    {
                         peer.LastDataProgressTs = nowTs;
+                        if (peer.ConsecutiveDataStalls > 0 && peer.ActivatedTs > 0
+                            && (nowTs - peer.ActivatedTs) * 1000.0 / Stopwatch.Frequency >= 20000.0)
+                        {
+                            peer.ConsecutiveDataStalls = 0;
+                        }
+                    }
                     needWake = true;
                 }
                 else if (kind == KindCommand || kind == KindBulk)
@@ -1052,7 +1278,14 @@ namespace TABCoopMod.Networking
                         ? ApplyAckToTx(peer.CmdTx, peerAckBase, peerSackMask)
                         : ApplyAckToTx(peer.BulkTx, peerAckBase, peerSackMask);
                     if (prog)
+                    {
                         peer.LastDataProgressTs = nowTs;
+                        if (peer.ConsecutiveDataStalls > 0 && peer.ActivatedTs > 0
+                            && (nowTs - peer.ActivatedTs) * 1000.0 / Stopwatch.Frequency >= 20000.0)
+                        {
+                            peer.ConsecutiveDataStalls = 0;
+                        }
+                    }
 
                     var rx = kind == KindCommand ? peer.CmdRx : peer.BulkRx;
                     var chunkBytes = new byte[plen];
@@ -1116,7 +1349,9 @@ namespace TABCoopMod.Networking
                     if (best != null)
                         peer.ActiveCandidate = best;
 
-                    if (!peer.TxEnabled && !peer.CutoverSignaled && peer.ActiveCandidate != null && match.PongCount >= 1)
+                    if (!peer.TxEnabled && !peer.CutoverSignaled && !peer.CircuitBroken
+                        && nowTs >= peer.FallbackCooldownUntilTs
+                        && peer.ActiveCandidate != null && match.PongCount >= 1)
                     {
                         peer.CutoverSignaled = true;
                         triggerCutover = true;
@@ -1292,7 +1527,7 @@ namespace TABCoopMod.Networking
                     lock (peer.Sync)
                     {
                         // 1. Send discovery/keepalive probes
-                        if (_sessionToken != 0 && peer.Candidates.Count > 0)
+                        if (_sessionToken != 0 && !peer.CircuitBroken && peer.Candidates.Count > 0)
                         {
                             double interval = peer.TxEnabled ? KeepaliveHeartbeatMs : DiscoveryProbeIntervalMs;
                             for (int c = 0; c < peer.Candidates.Count; c++)
@@ -1328,9 +1563,21 @@ namespace TABCoopMod.Networking
                                 string reason = silentMs >= DirectTimeoutMs
                                     ? $"path timeout ({silentMs:F0}ms silent)"
                                     : $"data channel stalled ({dataStallMs:F0}ms unacked, cmdFly={peer.CmdTx.InFlight.Count}, bulkFly={peer.BulkTx.InFlight.Count})";
-                                ModLogger.Warn($"[DirectFastPath] Direct {reason} for P{peer.PlayerId}; falling back cleanly to Steam P2P.");
+                                peer.ConsecutiveDataStalls++;
+                                if (peer.ConsecutiveDataStalls >= 3)
+                                {
+                                    peer.CircuitBroken = true;
+                                    ModLogger.Warn($"[DirectFastPath] Direct {reason} for P{peer.PlayerId} (#{peer.ConsecutiveDataStalls}); tripping circuit-breaker for this session (staying on Steam P2P).");
+                                }
+                                else
+                                {
+                                    double cooldownSec = peer.ConsecutiveDataStalls == 1 ? 10.0 : 30.0;
+                                    peer.FallbackCooldownUntilTs = nowTs + (long)(cooldownSec * Stopwatch.Frequency);
+                                    ModLogger.Warn($"[DirectFastPath] Direct {reason} for P{peer.PlayerId} (#{peer.ConsecutiveDataStalls}); falling back cleanly to Steam P2P (cooldown {cooldownSec:F0}s).");
+                                }
                                 peer.TxEnabled = false;
                                 peer.CutoverSignaled = false;
+                                peer.CutoverAckedByPeer = false;
                                 peer.VerifiedBidirectional = false;
                                 peer.ActiveCandidate = null;
 
@@ -1379,8 +1626,10 @@ namespace TABCoopMod.Networking
             }
             peer.CmdTx.InFlight.Clear();
             peer.CmdTx.PendingChunks.Clear();
+            peer.CmdTx.AckBase = peer.CmdTx.NextSeq > 0 ? peer.CmdTx.NextSeq - 1 : 0;
             peer.BulkTx.InFlight.Clear();
             peer.BulkTx.PendingChunks.Clear();
+            peer.BulkTx.AckBase = peer.BulkTx.NextSeq > 0 ? peer.BulkTx.NextSeq - 1 : 0;
             return list;
         }
 

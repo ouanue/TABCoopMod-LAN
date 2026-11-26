@@ -1,10 +1,15 @@
-﻿# package_release.ps1
+# package_release.ps1
 # Builds TABCoopMod (Release) and packages a drag-and-drop archive into dist/
 # containing ONLY runtime files + a plain-text user guide (no install scripts).
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.1.5-LAN"
+    [string]$Version = "v0.2.11-LAN",
+    # Assembly version written into TheyAreBillions.exe.config. This must stay pinned to the value
+    # compiled into TABCoopMod.dll (ModInfo.AssemblyVersion, currently 0.1.5.0) — NOT derived from
+    # $Version. The LAN build deliberately keeps the assembly version at 0.1.5.0 so an existing
+    # install keeps loading; only the advertised $Version string (0.2.11-LAN) moves.
+    [string]$AsmVersion = "0.1.5.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +19,7 @@ if ([string]::IsNullOrWhiteSpace($WorkspaceDir)) {
     $WorkspaceDir = Split-Path -Parent $PSScriptRoot
 }
 
-Write-Host "[1/3] Building TABCoopMod (Release)..."
+Write-Host "[1/4] Building TABCoopMod (Release)..."
 dotnet build "$WorkspaceDir\src\TABCoopMod\TABCoopMod.csproj" -c Release
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet build failed!"
@@ -26,7 +31,7 @@ $pkgName = "TABCoopMod-$Version"
 $stageDir = Join-Path $distRoot $pkgName
 $zipPath = Join-Path $distRoot "$pkgName.zip"
 
-Write-Host "[2/3] Staging release files in $stageDir..."
+Write-Host "[2/4] Staging release files in $stageDir..."
 if (Test-Path $stageDir) {
     Remove-Item $stageDir -Recurse -Force
 }
@@ -38,9 +43,12 @@ Copy-Item (Join-Path $binDir "0Harmony.dll") (Join-Path $stageDir "0Harmony.dll"
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.1.5.0"
+$asmVersion = $AsmVersion
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
-    $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+    # Upstream derives the config pin from the package version. The LAN build overrides it via
+    # -AsmVersion because ModInfo.AssemblyVersion is intentionally frozen at 0.1.5.0.
+    $derived = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+    Write-Host "[2/4] Version=$Version derived assembly version=$derived, using pinned $asmVersion (override with -AsmVersion)."
 }
 
 $configXml = @"
@@ -112,7 +120,7 @@ $guideText = @"
      - 不确定能不能通时，先点【测试房主连通性】：它只发一个探测包，
        会明确告诉你「可达 / 超时 / 被拒绝」以及对应的解决办法。
      - 前置条件：
-       · 两台机器的 Mod 版本必须完全一致（都是本版本 v0.1.5-LAN）。
+       · 两台机器的 Mod 版本必须完全一致（都是本版本 v0.2.11-LAN）。
        · 房主防火墙需放行 TCP 27099，可用管理员 PowerShell 执行：
          New-NetFirewallRule -DisplayName "They Are Billions LAN" ``
            -Direction Inbound -Protocol TCP -LocalPort 27099 -Action Allow
@@ -214,11 +222,51 @@ $guideText = @"
 "@
 [System.IO.File]::WriteAllText((Join-Path $stageDir "TABCoopMod_使用说明.txt"), $guideText, [System.Text.Encoding]::UTF8)
 
-Write-Host "[3/3] Creating zip archive at $zipPath..."
+Write-Host "[3/4] Creating zip archive at $zipPath..."
 if (Test-Path $zipPath) {
     Remove-Item $zipPath -Force
 }
 Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+
+# ---------------------------------------------------------------------------
+# [4/4] Bind the freshly built artifacts into the LAN one-click installer.
+#
+# scripts/TABCoopMod_LAN_installer.ps1 carries three fingerprints at the top
+# ($ExpectedZipSize / $ExpectedDllSize / $ExpectedDllHash). They must describe
+# THIS build, otherwise the post-install self-check reports "wrong dll".
+# Writing them here keeps the pair in sync instead of by hand.
+#
+# scripts/TABCoopMod_LAN_AutoInstall.bat is a base64 envelope around that
+# installer, so it is regenerated afterwards — otherwise users would still get
+# the previous script.
+# ---------------------------------------------------------------------------
+Write-Host "[4/4] Binding build fingerprints into the LAN installer..."
+
+$installerPath = Join-Path $WorkspaceDir "scripts\TABCoopMod_LAN_installer.ps1"
+if (Test-Path $installerPath) {
+    $dllFile = Join-Path $stageDir "TABCoopMod.dll"
+    $zipSize = (Get-Item $zipPath).Length
+    $dllSize = (Get-Item $dllFile).Length
+    $dllHash = (Get-FileHash $dllFile -Algorithm SHA256).Hash
+
+    $inst = [System.IO.File]::ReadAllText($installerPath)
+    $inst = [regex]::Replace($inst, '\$ExpectedZipSize\s*=\s*[^\r\n]*', "`$ExpectedZipSize  = $zipSize")
+    $inst = [regex]::Replace($inst, '\$ExpectedDllSize\s*=\s*[^\r\n]*', "`$ExpectedDllSize  = $dllSize")
+    $inst = [regex]::Replace($inst, '\$ExpectedDllHash\s*=\s*''[^'']*''', "`$ExpectedDllHash  = '$dllHash'")
+    $inst = [regex]::Replace($inst, '\$ExpectedBuild\s*=\s*''[^'']*''', "`$ExpectedBuild    = '$(Get-Date -Format ''yyyy-MM-dd HH:mm:ss'')'")
+    [System.IO.File]::WriteAllText($installerPath, $inst, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "  installer bound: zip=$zipSize dll=$dllSize sha256=$dllHash"
+
+    $autoInstall = Join-Path $WorkspaceDir "scripts\build_autoinstall.ps1"
+    if (Test-Path $autoInstall) {
+        & $autoInstall -InstallerScript $installerPath
+        if ($LASTEXITCODE -ne 0) { throw "build_autoinstall.ps1 failed!" }
+    } else {
+        Write-Host "  build_autoinstall.ps1 not found, TABCoopMod_LAN_AutoInstall.bat NOT regenerated." -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "  LAN installer not found, skipping fingerprint binding." -ForegroundColor Yellow
+}
 
 Write-Host "Release package created successfully!"
 Get-ChildItem $stageDir | Select-Object Name, Length

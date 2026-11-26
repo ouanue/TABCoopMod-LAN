@@ -42,6 +42,10 @@ coop_cam_*.json
 *.zxsav
 *.zxcheck
 
-# Local notes
+# Local notes & video showcase workspace
 .notes/
+video_showcase/
 *.pre_upstream_fix.bak
+
+#考虑适配的其他mod参考
+referencemod/

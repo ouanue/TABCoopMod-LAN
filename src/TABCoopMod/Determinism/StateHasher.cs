@@ -40,6 +40,20 @@ namespace TABCoopMod.Determinism
             public int Life;
             public bool IsDynamic;
             public bool IsStructure;
+            // Host-target metadata used by async alignment; only populated when the caller asks
+            // for it (SampleTargetMeta), so the deterministic hash itself never depends on it.
+            public bool HasTargetMeta;
+            public bool IsZombie;
+            public ulong TargetEntityId;
+            public float MoveX;
+            public float MoveY;
+        }
+
+        /// <summary>Production queue capture used by async delta patching.</summary>
+        public struct ProdQueueSample
+        {
+            public ulong EntityId;
+            public int[] CommandIds;
         }
 
         public struct LevelStateSnapshotDigest
@@ -91,6 +105,8 @@ namespace TABCoopMod.Determinism
             public ulong[] LifeBuckets;
             public ulong[] EntityBuckets;
             public List<EntityPosSample> DynamicPositions;
+            public List<ProdQueueSample> ProdQueues;
+            public bool SampleTargetMeta;
 
             /// <summary>
             /// Diagnostic only (TABCOOP_PROJ_DUMP=1): the projectile entity IDs hashed during this
@@ -98,7 +114,7 @@ namespace TABCoopMod.Determinism
             /// </summary>
             public List<ulong> ProjectileIds;
 
-            public void Reset(bool allocateBuckets, List<EntityPosSample> dynamicOut)
+            public void Reset(bool allocateBuckets, List<EntityPosSample> dynamicOut, List<ProdQueueSample> prodQueuesOut = null, bool sampleTargetMeta = false)
             {
                 EntityCount = 0;
                 ProjectileCount = 0;
@@ -114,6 +130,8 @@ namespace TABCoopMod.Determinism
                 LifeBuckets = allocateBuckets ? new ulong[BucketCount] : null;
                 EntityBuckets = allocateBuckets ? new ulong[BucketCount] : null;
                 DynamicPositions = dynamicOut;
+                ProdQueues = prodQueuesOut;
+                SampleTargetMeta = sampleTargetMeta;
                 ProjectileIds = allocateBuckets && TABCoopMod.Testing.TestHarnessConfig.ProjDump
                     ? new List<ulong>(64)
                     : null;
@@ -128,6 +146,7 @@ namespace TABCoopMod.Determinism
         public sealed class IncrementalEpochHasher
         {
             private readonly DigestAccumulators _acc = new DigestAccumulators();
+            private readonly List<DXEntity>[] _slotBuckets = new List<DXEntity>[EpochTicks];
             private int _lastSteppedTick = -1;
             private bool _inEpoch;
 
@@ -136,12 +155,15 @@ namespace TABCoopMod.Determinism
                 _inEpoch = false;
                 _lastSteppedTick = -1;
                 _acc.Reset(allocateBuckets: false, dynamicOut: null);
+                for (int i = 0; i < EpochTicks; i++)
+                    _slotBuckets[i]?.Clear();
             }
 
-            public bool Step(int curTick, out LevelStateSnapshotDigest digest, out List<EntityPosSample> dynamicPositions)
+            public bool Step(int curTick, out LevelStateSnapshotDigest digest, out List<EntityPosSample> dynamicPositions, out List<ProdQueueSample> prodQueues)
             {
                 digest = default;
                 dynamicPositions = null;
+                prodQueues = null;
 
                 var game = DXGame.Current;
                 object ls = GameBridge.CurrentLevelState;
@@ -158,39 +180,32 @@ namespace TABCoopMod.Determinism
                 {
                     if (slot != 0)
                         return false;
-                    _acc.Reset(allocateBuckets: true, dynamicOut: new List<EntityPosSample>(2048));
+                    bool sampleTargets = Sync.CoopSessionManager.IsInSyncedLevel
+                        && !Sync.CoopSessionManager.IsStrictMode
+                        && Sync.CoopSessionManager.EnableAsyncPosAlign
+                        && Sync.CoopSessionManager.Transport != null
+                        && Sync.CoopSessionManager.Transport.IsHost;
+                    _acc.Reset(
+                        allocateBuckets: true,
+                        dynamicOut: new List<EntityPosSample>(2048),
+                        prodQueuesOut: new List<ProdQueueSample>(16),
+                        sampleTargetMeta: sampleTargets);
+                    PartitionEntitiesForEpoch(game);
                     _inEpoch = true;
                 }
 
-                ulong targetSlot = (ulong)slot;
-                var fastEntities = GameBridge.GetEntitiesList(game);
-                if (fastEntities != null)
+                List<DXEntity> bucket = _slotBuckets[slot];
+                if (bucket != null)
                 {
-                    int n = fastEntities.Count;
+                    int n = bucket.Count;
                     for (int i = 0; i < n; i++)
                     {
-                        var entity = fastEntities[i];
+                        var entity = bucket[i];
                         if (entity == null || entity.Disposed)
-                            continue;
-                        if ((entity.ID & 0x8000000000000000UL) != 0)
-                            continue;
-                        if ((entity.ID % (ulong)EpochTicks) != targetSlot)
                             continue;
                         AccumulateEntity(entity, _acc);
                     }
-                }
-                else if (game.Entities != null)
-                {
-                    foreach (var entity in game.Entities)
-                    {
-                        if (entity == null || entity.Disposed)
-                            continue;
-                        if ((entity.ID & 0x8000000000000000UL) != 0)
-                            continue;
-                        if ((entity.ID % (ulong)EpochTicks) != targetSlot)
-                            continue;
-                        AccumulateEntity(entity, _acc);
-                    }
+                    bucket.Clear();
                 }
 
                 if (slot != EpochTicks - 1)
@@ -199,13 +214,52 @@ namespace TABCoopMod.Determinism
                 _inEpoch = false;
                 digest = FinalizeDigest(game, ls, curTick, _acc);
                 dynamicPositions = _acc.DynamicPositions;
+                prodQueues = _acc.ProdQueues;
                 _acc.DynamicPositions = null;
+                _acc.ProdQueues = null;
                 _acc.PosBuckets = null;
                 return true;
             }
+
+            private void PartitionEntitiesForEpoch(DXGame game)
+            {
+                for (int i = 0; i < EpochTicks; i++)
+                {
+                    if (_slotBuckets[i] == null)
+                        _slotBuckets[i] = new List<DXEntity>(256);
+                    else
+                        _slotBuckets[i].Clear();
+                }
+
+                // Single full-list partition pass at slot 0 filters out ~100k ignored ambient/visual bare DXEntities
+                // once per 60-tick epoch instead of modulo-checking 128k entities on every single tick.
+                var fastEntities = GameBridge.GetEntitiesList(game);
+                if (fastEntities != null)
+                {
+                    int n = fastEntities.Count;
+                    for (int i = 0; i < n; i++)
+                    {
+                        var entity = fastEntities[i];
+                        if (entity == null || entity.Disposed) continue;
+                        if ((entity.ID & 0x8000000000000000UL) != 0) continue;
+                        if ((GetOrClassifyEntityType(entity) & FlagIgnore) != 0) continue;
+                        _slotBuckets[(int)(entity.ID % (ulong)EpochTicks)].Add(entity);
+                    }
+                }
+                else if (game.Entities != null)
+                {
+                    foreach (var entity in game.Entities)
+                    {
+                        if (entity == null || entity.Disposed) continue;
+                        if ((entity.ID & 0x8000000000000000UL) != 0) continue;
+                        if ((GetOrClassifyEntityType(entity) & FlagIgnore) != 0) continue;
+                        _slotBuckets[(int)(entity.ID % (ulong)EpochTicks)].Add(entity);
+                    }
+                }
+            }
         }
 
-        public static LevelStateSnapshotDigest ComputeDigest(List<EntityPosSample> outDynamicPositions = null)
+        public static LevelStateSnapshotDigest ComputeDigest(List<EntityPosSample> outDynamicPositions = null, List<ProdQueueSample> outProdQueues = null)
         {
             var game = DXGame.Current;
             object ls = GameBridge.CurrentLevelState;
@@ -213,7 +267,7 @@ namespace TABCoopMod.Determinism
                 return new LevelStateSnapshotDigest();
 
             var acc = new DigestAccumulators();
-            acc.Reset(allocateBuckets: true, dynamicOut: outDynamicPositions);
+            acc.Reset(allocateBuckets: true, dynamicOut: outDynamicPositions, prodQueuesOut: outProdQueues);
 
             if (game.Entities != null)
             {
@@ -230,10 +284,8 @@ namespace TABCoopMod.Determinism
             return FinalizeDigest(game, ls, game.IAIterationInt, acc);
         }
 
-        private static void AccumulateEntity(DXEntity entity, DigestAccumulators acc)
+        private static byte GetOrClassifyEntityType(DXEntity entity)
         {
-            // Bare DXEntity instances (e.g. blood/hit sprites) and non-interactive ambient birds
-            // (Raven) are purely visual/ambient and do not affect simulation state.
             Type entityType = entity.GetType();
             if (!_entityTypeFlags.TryGetValue(entityType, out byte flags))
             {
@@ -250,6 +302,14 @@ namespace TABCoopMod.Determinism
                     flags = FlagStructure;
                 _entityTypeFlags[entityType] = flags;
             }
+            return flags;
+        }
+
+        private static void AccumulateEntity(DXEntity entity, DigestAccumulators acc)
+        {
+            // Bare DXEntity instances (e.g. blood/hit sprites) and non-interactive ambient birds
+            // (Raven) are purely visual/ambient and do not affect simulation state.
+            byte flags = GetOrClassifyEntityType(entity);
             if ((flags & FlagIgnore) != 0)
                 return;
 
@@ -275,10 +335,34 @@ namespace TABCoopMod.Determinism
 
             bool isDynamic = entity.PhysicalType == DXBodyType.Dynamic;
             bool isStructure = (flags & FlagStructure) != 0;
-            // Dynamic bodies carry position + HP for async alignment; static entities with HP
-            // (walls/buildings) are sampled too so host-authoritative HP correction covers them.
+            bool isZombie = (flags & FlagZombie) != 0;
+            // Dynamic bodies carry position + HP (and amortized host target metadata) for async alignment;
+            // static structures / HP entities are sampled too so host-authoritative HP and static structure
+            // correction cover them. The LAN branch keeps the same sample; ProjectileIds below is the only
+            // extra diagnostic channel it adds.
             if (acc.DynamicPositions != null && (isDynamic || isStructure || lifeValue > 0))
-                acc.DynamicPositions.Add(new EntityPosSample { Id = entity.ID, X = px, Y = py, Life = lifeValue, IsDynamic = isDynamic, IsStructure = isStructure });
+            {
+                bool hasTgt = isDynamic && acc.SampleTargetMeta;
+                ulong targetId = 0UL;
+                float moveX = float.NaN;
+                float moveY = float.NaN;
+                if (hasTgt)
+                    GameBridge.GetEntityCombatAndMoveTargets(entity, out targetId, out moveX, out moveY);
+                acc.DynamicPositions.Add(new EntityPosSample
+                {
+                    Id = entity.ID,
+                    X = px,
+                    Y = py,
+                    Life = lifeValue,
+                    IsDynamic = isDynamic,
+                    IsStructure = isStructure,
+                    HasTargetMeta = hasTgt,
+                    IsZombie = isZombie,
+                    TargetEntityId = targetId,
+                    MoveX = moveX,
+                    MoveY = moveY
+                });
+            }
 
             int bucketIdx = (int)(entity.ID & (ulong)(BucketCount - 1));
             long posMix = (long)entity.ID ^ (qx * 73856093L) ^ (qy * 19349663L);
@@ -307,7 +391,7 @@ namespace TABCoopMod.Determinism
             }
 
             if ((flags & FlagZombie) == 0)
-                acc.QueuedOrderCount += MixQueue(entity, ref acc.ProductionChecksum);
+                acc.QueuedOrderCount += MixQueue(entity, ref acc.ProductionChecksum, acc.ProdQueues);
         }
 
         private static LevelStateSnapshotDigest FinalizeDigest(DXGame game, object ls, int simTick, DigestAccumulators acc)
@@ -320,24 +404,42 @@ namespace TABCoopMod.Determinism
                 hash *= 1099511628211UL;
             }
 
-            digest.SimTick = simTick;
-            digest.GameTimeMs = game.GameTimeInt;
-            digest.Gold = GameBridge.GetLevelInt("Gold");
-            digest.Wood = GameBridge.GetLevelInt("Wood");
-            digest.Stone = GameBridge.GetLevelInt("Stone");
-            digest.Iron = GameBridge.GetLevelInt("Iron");
-            digest.Oil = GameBridge.GetLevelInt("Oil");
+            bool swappedToP1 = TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                && TABCoopMod.Sync.FactionContextManager.IsInitialized;
+            if (swappedToP1)
+            {
+                if (simTick > 0)
+                    TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                TABCoopMod.Sync.FactionContextManager.PushContext(1);
+            }
 
-            Mix(HashVersion);
-            Mix(digest.SimTick);
-            Mix(digest.GameTimeMs);
-            Mix(digest.Gold);
-            Mix(digest.Wood);
-            Mix(digest.Stone);
-            Mix(digest.Iron);
-            Mix(digest.Oil);
+            long reservationChecksum;
+            try
+            {
+                digest.SimTick = simTick;
+                digest.GameTimeMs = game.GameTimeInt;
+                digest.Gold = GameBridge.GetLevelInt("Gold");
+                digest.Wood = GameBridge.GetLevelInt("Wood");
+                digest.Stone = GameBridge.GetLevelInt("Stone");
+                digest.Iron = GameBridge.GetLevelInt("Iron");
+                digest.Oil = GameBridge.GetLevelInt("Oil");
 
-            long reservationChecksum = MixReservations(ls);
+                Mix(HashVersion);
+                Mix(digest.SimTick);
+                Mix(digest.GameTimeMs);
+                Mix(digest.Gold);
+                Mix(digest.Wood);
+                Mix(digest.Stone);
+                Mix(digest.Iron);
+                Mix(digest.Oil);
+
+                reservationChecksum = MixReservations(ls);
+            }
+            finally
+            {
+                if (swappedToP1)
+                    TABCoopMod.Sync.FactionContextManager.PopContext();
+            }
             digest.ReservationChecksum = reservationChecksum;
             digest.EntityCount = acc.EntityCount;
             digest.ProjectileCount = acc.ProjectileCount;
@@ -367,6 +469,12 @@ namespace TABCoopMod.Determinism
             Mix(acc.ProjectileChecksum);
             Mix(acc.ProductionChecksum);
             Mix(reservationChecksum);
+            if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
+            {
+                Mix(unchecked((long)TABCoopMod.Sync.FactionOwnershipTracker.ComputeOwnershipHash()));
+                Mix(unchecked((long)TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash()));
+                Mix(unchecked((long)TABCoopMod.Sync.WonderCrowdfundManager.ComputeHash()));
+            }
             digest.HardHash = hash;
 
             Mix(acc.PosChecksum);
@@ -381,7 +489,7 @@ namespace TABCoopMod.Determinism
                 || typeName.IndexOf("Proyectile", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private static int MixQueue(DXEntity entity, ref long productionChecksum)
+        private static int MixQueue(DXEntity entity, ref long productionChecksum, List<ProdQueueSample> prodQueuesOut)
         {
             IList orders;
             try { orders = GameBridge.GetOrdersQueued(GameBridge.GetCommandableObject(entity)); }
@@ -393,16 +501,25 @@ namespace TABCoopMod.Determinism
             if (orders == null || orders.Count == 0) return 0;
 
             int count = 0;
+            int[] captured = prodQueuesOut != null ? new int[orders.Count] : null;
             for (int slot = 0; slot < orders.Count; slot++)
             {
                 object item = orders[slot];
                 if (item == null) continue;
                 int commandId = GameBridge.GetOrderCommandId(item);
+                if (captured != null && count < captured.Length)
+                    captured[count] = commandId;
                 count++;
                 // Keyed by owner entity ID + slot + command id; deterministic and order-independent.
                 productionChecksum += (long)entity.ID
                     ^ ((long)(slot + 1) * 2654435761L)
                     ^ ((long)commandId * 2246822519L);
+            }
+            if (prodQueuesOut != null && count > 0)
+            {
+                if (count < captured.Length)
+                    Array.Resize(ref captured, count);
+                prodQueuesOut.Add(new ProdQueueSample { EntityId = entity.ID, CommandIds = captured });
             }
             return count;
         }

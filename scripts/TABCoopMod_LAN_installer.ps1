@@ -1,29 +1,35 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Host.UI.RawUI.WindowTitle = 'TABCoopMod 局域网版 一键安装'
 
-# ---- 本版发行包指纹（改版本时必须同步）----
-$ExpectedZipSize  = 1087698
-$ExpectedDllSize  = 516096
-$ExpectedDllHash  = '3B8515D92C28851A0F06BEE4C03CE33C9BBEA4A2BDF1AF4C4D9241508E8710A3'
+# ---- 本版发行包指纹（由 scripts/package_release.ps1 构建时自动写入）----
+# 三个值都是 package_release.ps1 打完包后回填的：
+#   $ExpectedZipSize  —— dist\TABCoopMod-v0.2.11-LAN.zip 的字节数
+#   $ExpectedDllSize  —— 包内 TABCoopMod.dll 的字节数
+#   $ExpectedDllHash  —— 包内 TABCoopMod.dll 的 SHA256（唯一判定依据）
+# 置 0 / 空串表示"本文件尚未与某个具体构建绑定"，此时安装器会跳过自校验并给出
+# 明确提示，而不是误报"装进去的不是这一版"。
+$ExpectedZipSize  = 0
+$ExpectedDllSize  = 0
+$ExpectedDllHash  = ''
 # 只用于提示，不参与判定。zip 内部时间戳只有 2 秒精度，所以从压缩包解出来的
-# 文件时间是 14:08:16，而在开发机上直接构建的是 14:08:17 —— 两者是同一个构建，
-# 判定一律以 SHA256 为准。
-$ExpectedBuild    = '2026-11-21 00:42:23（zip 只有 2 秒精度，若显示 00:42:21 或 00:42:22 也对）'
+# 文件时间与开发机上直接构建的可能差 1 秒 —— 两者是同一个构建，判定一律以
+# SHA256 为准。
+$ExpectedBuild    = '（未绑定构建：请以 SHA256 为准）'
 
 function Say($t, $c = 'Gray') { Write-Host $t -ForegroundColor $c }
 function Ok($t) { Write-Host $t -ForegroundColor Green }
 function Bad($t) { Write-Host $t -ForegroundColor Red }
 function Warn($t) { Write-Host $t -ForegroundColor Yellow }
 
-$ZipUrl = 'https://github.com/ouanue/TABCoopMod-LAN/releases/download/v0.1.5-LAN/TABCoopMod-v0.1.5-LAN.zip'
-$ZipPath = Join-Path $env:TEMP 'TABCoopMod-v0.1.5-LAN.zip'
+$ZipUrl = 'https://github.com/ouanue/TABCoopMod-LAN/releases/download/v0.2.11-LAN/TABCoopMod-v0.2.11-LAN.zip'
+$ZipPath = Join-Path $env:TEMP 'TABCoopMod-v0.2.11-LAN.zip'
 $WorkDir = Join-Path $env:TEMP 'tabcoop_lan_install'
 
 Say ''
 Say '==============================================' Cyan
-Say '  TABCoopMod 局域网版 (v0.1.5-LAN) 一键安装' Cyan
+Say '  TABCoopMod 局域网版 (v0.2.11-LAN) 一键安装' Cyan
 Say '==============================================' Cyan
 Say ''
 
@@ -146,13 +152,17 @@ for ($i = 1; $i -le 3 -and -not $downloaded; $i++) {
     }
 }
 if (-not $downloaded -or -not (Test-Path $ZipPath)) {
-    Bad '下载失败。请检查网络，或让队友直接把 TABCoopMod-v0.1.5-LAN.zip 传给你，'
+    Bad '下载失败。请检查网络，或让队友直接把 TABCoopMod-v0.2.11-LAN.zip 传给你，'
     Say '然后把它放到 %TEMP% 目录下再重新运行本程序。'
     Read-Host '按回车退出'; exit 1
 }
 $size = (Get-Item $ZipPath).Length
 Ok ("下载完成：{0:N0} 字节" -f $size)
-if ($size -ne $ExpectedZipSize) {
+$fingerprintBound = ($ExpectedZipSize -gt 0 -and $ExpectedDllSize -gt 0 -and -not [string]::IsNullOrWhiteSpace($ExpectedDllHash))
+if (-not $fingerprintBound) {
+    Warn '注意：本安装器未绑定具体构建的指纹（$ExpectedZipSize/$ExpectedDllSize/$ExpectedDllHash 为空）。'
+    Say  '      会按通用流程安装并在最后做哈希展示，不做"是不是这一版"的硬判定。'
+} elseif ($size -ne $ExpectedZipSize) {
     Warn ("注意：大小与预期不同（预期 {0:N0} 字节）。可能下载到了旧版本或被截断。" -f $ExpectedZipSize)
     Say  '      继续安装会在最后一步做哈希校验，届时会明确告诉你对不对。'
 }
@@ -174,9 +184,9 @@ foreach ($f in $files) {
     if (-not (Test-Path $src)) { Warn "安装包里缺少 $f（跳过）"; continue }
     $dst = Join-Path $gameDir $f
     if ($f -in @('TABCoopMod.dll','TABCoopMod.pdb','TheyAreBillions.exe.config','0Harmony.dll')) {
-        if ((Test-Path $dst) -and -not (Test-Path ($dst + '.upstream-v0.1.5.bak'))) {
-            Copy-Item $dst ($dst + '.upstream-v0.1.5.bak') -Force
-            Say "  已备份原文件：$f.upstream-v0.1.5.bak"
+        if ((Test-Path $dst) -and -not (Test-Path ($dst + '.upstream-v0.2.11.bak'))) {
+            Copy-Item $dst ($dst + '.upstream-v0.2.11.bak') -Force
+            Say "  已备份原文件：$f.upstream-v0.2.11.bak"
         }
     }
     Copy-Item $src $dst -Force
@@ -191,7 +201,17 @@ $dllOk = $false
 if (Test-Path $dllPath) {
     $dllSize = (Get-Item $dllPath).Length
     $dllHash = (Get-FileHash $dllPath -Algorithm SHA256).Hash
-    if ($dllSize -eq $ExpectedDllSize -and $dllHash -eq $ExpectedDllHash) {
+    if (-not $fingerprintBound) {
+        # 未绑定构建：只做"文件确实被覆盖了"的健全性检查（大小与包内一致）
+        if ($dllSize -gt 0) {
+            $dllOk = $true
+            Ok '  TABCoopMod.dll 已就位（未绑定指纹，仅做了存在性/大小检查）'
+            Say ("    大小 {0:N0} 字节，SHA256 {1}" -f $dllSize, $dllHash)
+            Say '    如需严格校验，请从同一 Release 页面下载 .zip 与安装器，或手动比对 SHA256。'
+        } else {
+            Bad '  校验失败：装进去的 TABCoopMod.dll 大小为 0。'
+        }
+    } elseif ($dllSize -eq $ExpectedDllSize -and $dllHash -eq $ExpectedDllHash) {
         $dllOk = $true
         Ok '  TABCoopMod.dll 校验通过（新版本已就位）'
         Say ("    大小 {0:N0} 字节，SHA256 {1}" -f $dllSize, $dllHash)
@@ -283,6 +303,6 @@ Say '本版日志里每个校验周期都带 phys=物理步数，是这次排查
 Say ''
 Say '卸载：删掉游戏目录里的 TABCoopMod.dll / TABCoopMod.pdb / 0Harmony.dll /'
 Say '      steam_appid.txt / TABCoopMod_使用说明.txt，并把'
-Say '      TheyAreBillions.exe.config.upstream-v0.1.5.bak 改回 TheyAreBillions.exe.config'
+Say '      TheyAreBillions.exe.config.upstream-v0.2.11.bak 改回 TheyAreBillions.exe.config'
 Say ''
 Read-Host '按回车退出'

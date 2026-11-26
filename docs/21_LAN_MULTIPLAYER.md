@@ -1,4 +1,4 @@
-# 13 — 局域网（LAN）原生联机
+# 21 — 局域网（LAN）原生联机
 
 > 面向对象：维护者、二次开发者。
 > 面向玩家的操作说明另见游戏目录内的 `TABCoopMod_局域网联机说明.txt`。
@@ -437,13 +437,14 @@ string mode = CoopSessionManager.IsLanSession ? "局域网"
 ### 3.6 `Core/ModInfo.cs` — 版本号策略
 
 ```csharp
-public const string Version = "0.1.5-LAN";
+public const string Version = "0.2.11-LAN";     // 随上游基线走
+public const string Tag     = "v" + Version;    // "v0.2.11-LAN"
 public const string AssemblyVersion = "0.1.5.0";   // 故意不变
 ```
 
-`AssemblyVersion` 保持 `0.1.5.0` 是**刻意**的：游戏根目录的 `TheyAreBillions.exe.config` 里，`appDomainManagerAssembly` 钉死了 `TABCoopMod, Version=0.1.5.0`。改程序集版本就得连带改游戏 config，而 config 是注入入口，动它风险大且会影响卸载还原。
+`AssemblyVersion` 保持 `0.1.5.0` 是**刻意**的：游戏根目录的 `TheyAreBillions.exe.config` 里，`appDomainManagerAssembly` 钉死了 `TABCoopMod, Version=0.1.5.0`。改程序集版本就得连带改游戏 config，而 config 是注入入口，动它风险大且会影响卸载还原。`scripts/package_release.ps1` 用独立的 `-AsmVersion`（默认 `0.1.5.0`）写 config，不从包版本推导，就是为了让这条约束不会被"顺手改版本号"破坏。
 
-`Version`（协议版本，握手里传输）改成 `0.1.5-LAN`，效果是本 LAN 版与上游 v0.1.5 混装时，握手会**显式**触发 `OnVersionMismatch` 弹窗报"版本不匹配"，而不是静默走错协议导致更难看懂的卡死或错位。
+`Version`（协议版本，握手里传输，也是 Steam 大厅的 `tab_coop_ver` 元数据）从 `0.1.5-LAN` 提到 `0.2.11-LAN`：本分支已移植上游 `v0.2.11` 的全部协议改动（异步增量对齐、生产队列同步、多阵营、确定性迷雾等），与上游 `v0.1.5`（乃至未打 LAN 补丁的上游 `v0.2.11`）混装时握手会**显式**触发 `OnVersionMismatch` 弹窗报"版本不匹配"，而不是静默走错协议导致更难看懂的卡死或错位。
 
 ---
 
@@ -484,7 +485,7 @@ public const string AssemblyVersion = "0.1.5.0";   // 故意不变
 | --- | --- |
 | 绑定非回环 | `netstat` → `0.0.0.0:27099 Listen`；日志 `Host listening on 0.0.0.0:27099 (Lan=True)` |
 | 跨网卡可达 | `Test-NetConnection 192.168.1.100:27099` = True；虚拟网卡 `26.x.x.x:27099` = True |
-| 跨进程握手 | 客机日志 `HandshakeAccepted! LocalPlayerId=2, Peers=2, HostVer=0.1.5-LAN` |
+| 跨进程握手 | 客机日志 `HandshakeAccepted! LocalPlayerId=2, Peers=2, HostVer=0.2.11-LAN` |
 | 双端房间状态 | 两端 `peers` 均含 2 人，客机 `ready=true`，房主 `canStart=true` |
 | UI 显示 | 客机 `角色: 客机 P2 \| 链路: LAN (192.168.1.100:27099) \| RTT: 22ms` |
 | 纯手动入口 | 不借助任何钩子，点【创建局域网房间】即监听 `0.0.0.0:27099` |
@@ -562,7 +563,7 @@ public const string AssemblyVersion = "0.1.5.0";   // 故意不变
 
 ## 6. 已知限制
 
-- **两台版本必须一致**（都是 `v0.1.5-LAN`）。混装上游客机，握手报版本不匹配。
+- **两台版本必须一致**（都是 `v0.2.11-LAN`）。混装上游任意版本（含 `v0.1.5-LAN` / 官方 `v0.2.11`）的客机，握手报版本不匹配。
 - **联机失步自愈（v6，引擎并行循环序列化）**：真正根因不在 mod 的异步 tick，而在引擎 `DXVision.dll` 的 `DXHelper_Task.For`——它把循环体按 `minIterationsForConcurrency`/`maxCores` 切块后多线程跑，于是共享累加器、broadphase 插入、arbiter 候选的**访问顺序取决于核数与线程调度**，两台机器（甚至同机两次运行）会得到不同的浮点舍入，逐 tick 累积成位置漂移，攒到 `MissingOnClient≥10` 连续 4 次就触发 `Auto-resync` 快照重建（即用户看到的"每 1~3 分钟断线重连"，日志里 780~860KB 快照、8~11 秒卡顿）。**v6 修复**：Harmony 前缀替换 `DXHelper_Task.For` 的三个重载，在确定性沙箱内改为串行 `for` 循环；物理两段循环（`StartUpdatePhysics` 与 `OnNewPositionComputed` 回读）与**逻辑 tick 本身**都串行化。A/A 对照（同一二进制、同一存档 `PVE2.zxsav`、同一种子 `20261109`、零输入）此前约一半的运行会漂移，修复后连续多轮全绿。代价：物理步进变慢（17k 实体存档 `physFor1` ≈ 6~9ms/t，帧率约 12~17fps），正确性优先。想要帧率可以把逻辑 tick 的串行关掉：`TABCOOP_SERIALIZE_LOGIC=0`（物理串行不可关，否则必然漂移）。另有 `TABCOOP_PROJ_DUMP=1` 会按 epoch 打印 `[ProjDump] Tick=… role=… count=… ids=…`，用于对比两端抛射物集合。
 - **异步 tick 重叠默认关闭（v6.1）**：`LockstepClock.cs` 的 `canOverlapAsync` 改为 opt-in，只有 `TABCOOP_ENABLE_ASYNC_TICK=1` 才开。重叠时逻辑 tick 跑在 `_TaskLogic` 续体线程上（引擎自己的 `UpdateGameLogic` body），与主线程的渲染/DXScene pass 交错，实体位置被采样的时刻就由**每台机器的线程调度**决定 —— 实时联机里表现为每段开始 60~200 tick 内出现亚像素位置漂移，随后 `MissingOnClient` 攒够就 1~4 分钟重建一次快照。A/A 测试一直靠 harness 设 `TABCOOP_DISABLE_ASYNC_TICK=1` 关着它，所以此前的连绿不能证明"开着重叠也是确定的"；而发布版恰恰跑在默认开启上。同步 tick 与回放路径一致，代价是后期存档吞吐压在 12~30fps。
 - **`phys=` 物理步数对照**：每个 epoch 的摘要末尾带 `phys=<DXPhysicWorld.NUpdates>`，两端同 tick 必须相同；不一致时在 `MATCH` 行后追加 `PHYS-UPDATES-MISMATCH host=… client=… delta=…`。`phys=` **不进** `HardHash`/`FullHash`；v6.2 起它随 `StateChecksumReport` 的 wire 末尾追加（仍是 append-only，旧构建对端照常解析），所以 MATCH 行不再出现假的 `client=0`。
@@ -599,10 +600,27 @@ public const string AssemblyVersion = "0.1.5.0";   // 故意不变
 
 ## 7. 与上游的关系
 
-本改造基于上游 v0.1.5（`Negative12/TABCoopMod`）。改动集中在 4 个源文件 + 2 个测试文件 + csproj，均向后兼容：
+本改造最初基于上游 `v0.1.5`（`Negative12/TABCoopMod`），现已**整体移植到上游 `v0.2.11` 之上**。LAN 改动集中在 `Networking/INetworkTransport.cs`、`Sync/CoopSessionManager.cs`、`Core/GameBridge.cs`、`UI/CoopLobbyWindow.cs`、`Core/ModInfo.cs` + `Testing/*` + csproj，保持向后兼容：
 
 - 所有旧公开签名保留（转发到新实现）
 - Steam 与 LocalLoopback 两条既有链路行为零变化
-- `AssemblyVersion` 不变，游戏 `exe.config` 无需修改
+- `AssemblyVersion` 仍为 `0.1.5.0`，游戏 `exe.config` 无需修改
+
+移植到 `v0.2.11` 时与上游逐个冲突块的取舍（14 个文件、60+ 块）：
+
+| 位置 | 上游 `v0.2.11` 变化 | LAN 分支保留 |
+| --- | --- | --- |
+| `LockstepClock` 客户端追赶 | 按 `clientSpeedCeil` + `isHeavySingleTick` 分级限速 | 整段取上游；`canOverlapAsync` 改为 `inCoop ? EnableAsyncTick : SoloDeterministicMode`（LAN 侧 async 仍为 opt-in） |
+| `LockstepClock` 单 tick 执行 | 新增 `_fastRunLogicLambda` 委托绕过反射 | 取上游分支，`_inSingleTickStep` 语义下沉到委托为空的 else 分支 |
+| `LockstepClock` 渲染插值 | 改为读 `PublishSnapshot()` 发布的快照缓冲，不再在渲染路径上加物理锁 | 取上游快照方案，保留本分支的两条不变式注释（先 bail-out 再改状态、重入保护） |
+| `CoopSessionManager` 快照广播 | 抽出 `BroadcastSnapshotChunksToClients` helper | 在 helper 尾部追加 `LockstepClock.SharedClockOriginMs`（append-only） |
+| `CoopSessionManager` 摘要报文 | 改为按需 `FormatDigestSummary`、写端加 `idCounter` | 保留 `PhysicsUpdates` 的 append-only 尾巴（诊断用，不入哈希） |
+| `CoopSessionManager` 异步对齐 | 新增 `MaxAsyncNudgeCells` 上限与僵尸例外、target 对齐 | 与本分支的 micro band（`MicroAlignFloorCells` / `MicroAlignCooldownTicks`）合并，日志同时带 `micro=` |
+| `CoopSessionManager` 校验日志 | 新增节流（`_suppressedChecksum*`）与 `substantiveDiff` 的 async 条件 | 取上游节流，保留 `physNote`、首次 `LogPosBucketDiff` |
+| `UI/CoopLobbyWindow` | 新增游戏模式/预设/出生布局/败北规则四个下拉框 + 客户端提示框 | 四个下拉框取代本分支的「新局预设」按钮；房间码文本框与复制按钮保留 |
+| `Core/GameBridge` | 已内置 `Suspend/RestoreLocalBuildCursorEnergyPreview` 与 `public static Type TypeStructure` | 删掉本分支的 `_typeStructure` 私有字段与重复属性，只留能量预览隔离的 5 个句柄字段 |
+| `Core/ObfuscatedSymbols` | 新增 16~22 号节（键盘绑定、异步对齐、Phase 2&3、多阵营 M1~M4、确定性迷雾） | 本分支的市民/建造预览符号并入 17 号节，后续节顺延 |
+| `Determinism/StateHasher` | 新增 `ProdQueueSample`、`SampleTargetMeta`、僵尸/目标采样 | 全留；仅额外保留 `ProjectileIds`（`TABCOOP_PROJ_DUMP=1` 时采集） |
+| `docs/13_LAN_MULTIPLAYER.md` | 上游占用 13 号（异步对齐方案） | 本文件改名为 **21 号**，正文引用同步更新 |
 
 若上游后续实现 LAN，可参考本改造的取舍：复用既有传输的握手与帧格式、拆分 `IsLanSession` 判定、LAN 不挂 Chaos 包装（避免 13 字节 roster 错位）。
