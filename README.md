@@ -317,20 +317,3 @@ TABCoopMod/
 | [`docs/21_LAN_MULTIPLAYER.md`](docs/21_LAN_MULTIPLAYER.md) | **本分支新增**：局域网原生联机改造动机、传输复用、双栈 IPv6、房间码与已知限制 |
 | [`docs/archive/`](docs/archive/SESSION_CHANGELOG_S1_TO_S6.md) | 早期深度根因复盘与会话 1~6 历史演进日志 |
 
-</details>
-
----
-
-## 赞赏支持
-
-如果这个 Mod 给你和朋友带来了快乐，欢迎请作者喝一杯奶茶 ☕
-
-<div align="center">
-
-**千言万语，感谢所有人的热爱与支持！**
-
-![林观月 的微信赞赏码](docs/assets/wechat_reward_qr.jpg)
-
-*微信扫一扫，向 林观月 赞赏*
-
-</div>
