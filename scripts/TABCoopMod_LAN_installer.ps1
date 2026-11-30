@@ -1,11 +1,11 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Host.UI.RawUI.WindowTitle = 'TABCoopMod 局域网版 一键安装'
 
 # ---- 本版发行包指纹（由 scripts/package_release.ps1 构建时自动写入）----
 # 三个值都是 package_release.ps1 打完包后回填的：
-#   $ExpectedZipSize  —— dist\TABCoopMod-v0.2.11-LAN.zip 的字节数
+#   $ExpectedZipSize  —— dist\TABCoopMod-v0.2.16-LAN.zip 的字节数
 #   $ExpectedDllSize  —— 包内 TABCoopMod.dll 的字节数
 #   $ExpectedDllHash  —— 包内 TABCoopMod.dll 的 SHA256（唯一判定依据）
 # 置 0 / 空串表示"本文件尚未与某个具体构建绑定"，此时安装器会跳过自校验并给出
@@ -23,13 +23,13 @@ function Ok($t) { Write-Host $t -ForegroundColor Green }
 function Bad($t) { Write-Host $t -ForegroundColor Red }
 function Warn($t) { Write-Host $t -ForegroundColor Yellow }
 
-$ZipUrl = 'https://github.com/ouanue/TABCoopMod-LAN/releases/download/v0.2.11-LAN/TABCoopMod-v0.2.11-LAN.zip'
-$ZipPath = Join-Path $env:TEMP 'TABCoopMod-v0.2.11-LAN.zip'
+$ZipUrl = 'https://github.com/ouanue/TABCoopMod-LAN/releases/download/v0.2.16-LAN/TABCoopMod-v0.2.16-LAN.zip'
+$ZipPath = Join-Path $env:TEMP 'TABCoopMod-v0.2.16-LAN.zip'
 $WorkDir = Join-Path $env:TEMP 'tabcoop_lan_install'
 
 Say ''
 Say '==============================================' Cyan
-Say '  TABCoopMod 局域网版 (v0.2.11-LAN) 一键安装' Cyan
+Say '  TABCoopMod 局域网版 (v0.2.16-LAN) 一键安装' Cyan
 Say '==============================================' Cyan
 Say ''
 
@@ -152,7 +152,7 @@ for ($i = 1; $i -le 3 -and -not $downloaded; $i++) {
     }
 }
 if (-not $downloaded -or -not (Test-Path $ZipPath)) {
-    Bad '下载失败。请检查网络，或让队友直接把 TABCoopMod-v0.2.11-LAN.zip 传给你，'
+    Bad '下载失败。请检查网络，或让队友直接把 TABCoopMod-v0.2.16-LAN.zip 传给你，'
     Say '然后把它放到 %TEMP% 目录下再重新运行本程序。'
     Read-Host '按回车退出'; exit 1
 }
@@ -184,9 +184,17 @@ foreach ($f in $files) {
     if (-not (Test-Path $src)) { Warn "安装包里缺少 $f（跳过）"; continue }
     $dst = Join-Path $gameDir $f
     if ($f -in @('TABCoopMod.dll','TABCoopMod.pdb','TheyAreBillions.exe.config','0Harmony.dll')) {
-        if ((Test-Path $dst) -and -not (Test-Path ($dst + '.upstream-v0.2.11.bak'))) {
-            Copy-Item $dst ($dst + '.upstream-v0.2.11.bak') -Force
-            Say "  已备份原文件：$f.upstream-v0.2.11.bak"
+        # 备份写到 TABCoopMod_Logs\ConfigBackup\，不再往游戏根目录扔 .bak：
+        # 原版会扫描根目录文件名，遗留的 *.bak / *.ori 会触发校验告警（上游 v0.2.16
+        # 已在启动时把旧的根目录 .bak 迁移走，安装器不能再把污染装回去）。
+        if (Test-Path $dst) {
+            $bakDir  = Join-Path $gameDir 'TABCoopMod_Logs\ConfigBackup'
+            $bakPath = Join-Path $bakDir ($f + '.pre-v0.2.16-LAN.bak')
+            if (-not (Test-Path $bakPath)) {
+                New-Item -ItemType Directory -Force -Path $bakDir | Out-Null
+                Copy-Item $dst $bakPath -Force
+                Say "  已备份原文件：TABCoopMod_Logs\ConfigBackup\$f.pre-v0.2.16-LAN.bak"
+            }
         }
     }
     Copy-Item $src $dst -Force
@@ -303,6 +311,6 @@ Say '本版日志里每个校验周期都带 phys=物理步数，是这次排查
 Say ''
 Say '卸载：删掉游戏目录里的 TABCoopMod.dll / TABCoopMod.pdb / 0Harmony.dll /'
 Say '      steam_appid.txt / TABCoopMod_使用说明.txt，并把'
-Say '      TheyAreBillions.exe.config.upstream-v0.2.11.bak 改回 TheyAreBillions.exe.config'
+Say '      TABCoopMod_Logs\ConfigBackup\ 下的 *.pre-v0.2.16-LAN.bak 改回原名即可还原配置'
 Say ''
 Read-Host '按回车退出'

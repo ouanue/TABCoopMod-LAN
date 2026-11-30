@@ -189,6 +189,51 @@ namespace TABCoopMod.Networking
             return $"{innerLine} | Chaos(lat={_cfg.LatencyMs}ms, jit={_cfg.JitterMs}ms, loss={_cfg.LossRate:P1}, sent={Scheduled}, dlv={Delivered}, drop={Dropped})";
         }
 
+        public bool TryGetPeerDiagnostics(byte peerPlayerId, out PeerConnectionDiag diag)
+        {
+            if (_inner is ITransportDiagnostics innerDiag && innerDiag.TryGetPeerDiagnostics(peerPlayerId, out diag))
+            {
+                if (IsChaosActive)
+                {
+                    diag.IsDirectUdp = false;
+                    diag.DirectRttMs = -1.0;
+                    diag.PathSummary = $"{diag.PathSummary} [波动 {_cfg.LatencyMs}ms ±{_cfg.JitterMs}ms 丢包{_cfg.LossRate * 100.0:0.#}%]";
+                }
+                return true;
+            }
+            diag = new PeerConnectionDiag
+            {
+                PlayerId = peerPlayerId,
+                IsDirectUdp = false,
+                PathSummary = ActivePathSummary,
+                DirectRttMs = -1.0
+            };
+            return IsActive;
+        }
+
+        public bool TryGetPeerOutboundBulkPendingBytes(byte peerPlayerId, out long pendingBytes)
+        {
+            pendingBytes = 0;
+            if (!IsActive) return false;
+
+            for (int i = 0; i < _queue.Count; i++)
+            {
+                var p = _queue[i];
+                if (!p.Incoming && p.Channel == SendChannel.ReliableOrdered
+                    && (p.Broadcast || p.Target == peerPlayerId) && p.Payload != null)
+                {
+                    pendingBytes += p.Payload.Length;
+                }
+            }
+
+            if (_inner is ITransportDiagnostics innerDiag && innerDiag.TryGetPeerOutboundBulkPendingBytes(peerPlayerId, out long innerPending))
+            {
+                pendingBytes += Math.Max(0L, innerPending);
+                return true;
+            }
+            return true;
+        }
+
         public event Action<byte, PacketType, BinaryReader> OnPacketReceived;
         public event Action<PeerInfo> OnPeerConnected;
         public event Action<byte> OnPeerDisconnected;
@@ -196,6 +241,7 @@ namespace TABCoopMod.Networking
 
         public void StartHost(int maxPlayers = 3) => _inner.StartHost(maxPlayers);
         public void ConnectToHost(string targetAddressOrSteamId) => _inner.ConnectToHost(targetAddressOrSteamId);
+        public void DisconnectPeer(byte playerId) => _inner.DisconnectPeer(playerId);
 
         public void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<BinaryWriter> writePayload)
         {

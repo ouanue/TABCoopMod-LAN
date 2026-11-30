@@ -27,6 +27,7 @@ namespace TABCoopMod.UI
             public DXTextObject Swatch;
             public DXTextObject NameLabel;
             public DXTextObject RoleBadge;
+            public CompactLobbyButton SwapButton;
         }
 
         private sealed class CompactLobbyButton : DXButton
@@ -101,6 +102,8 @@ namespace TABCoopMod.UI
 
         // Top identity & shared view containers
         private static DXTextObject _identityLabel;
+        private static DXTextObject _connLine1;
+        private static DXTextObject _connLine2;
         private static DXObject _entryView;
         private static DXObject _roomView;
 
@@ -110,7 +113,11 @@ namespace TABCoopMod.UI
         private static DXButton _btnCreateLan;
         private static DXTextObject _probeCardText;
         private static DXButton _btnJoinLoopback;
+        // v0.2.13: one-click rejoin of the last LAN endpoint + its read-out line.
         private static DXButton _btnJoinLan;
+        private static DXButton _btnJoinLast;
+        private static DXTextObject _lastLanAddressText;
+        // fork: read-only reachability check for the host's IP:port.
         private static DXButton _btnProbeLan;
         private static DXButton _btnRefreshProbe;
         private static DXTextObject _entryMessageText;
@@ -178,6 +185,13 @@ namespace TABCoopMod.UI
                 case "join_lan":
                     JoinLanRoomClicked();
                     return true;
+                case "join_lan_loopback":
+                    // Upstream v0.2.13 test-action semantics: programmatic LAN-TCP join of the local
+                    // host on the default port, no input dialog. Kept as an alias because fork's
+                    // "join_lan" opens the clipboard-paste dialog (ControlServer cannot answer it).
+                    CoopSessionManager.JoinSessionLan("127.0.0.1:" + LocalTcpLoopbackTransport.DefaultPort);
+                    RefreshUI();
+                    return true;
                 case "join_lan_direct":
                     // Test hook: connect without the engine input dialog (ControlServer passes
                     // the target through _pendingLanTarget by setting it first).
@@ -213,6 +227,18 @@ namespace TABCoopMod.UI
                     return true;
                 case "open_custom_map":
                     OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true);
+                    return true;
+                case "swap_seat_1":
+                    CoopSessionManager.RequestSeatSwap(1);
+                    RefreshUI();
+                    return true;
+                case "swap_seat_2":
+                    CoopSessionManager.RequestSeatSwap(2);
+                    RefreshUI();
+                    return true;
+                case "swap_seat_3":
+                    CoopSessionManager.RequestSeatSwap(3);
+                    RefreshUI();
                     return true;
                 case "toggle_balance_preset":
                     CoopSessionManager.ToggleBalancePreset();
@@ -307,6 +333,23 @@ namespace TABCoopMod.UI
             }
         }
 
+        /// <summary>Called when a join attempt is rejected after returning to entry view.</summary>
+        public static void NotifyEntryError(string message)
+        {
+            _entryStatusMessage = message ?? string.Empty;
+            if (_window != null && !_isClosing)
+                RefreshUI();
+        }
+
+        /// <summary>Clears stale lobby window reference when a level load resets the scene.</summary>
+        internal static void ClearStaleWindowOnLevelEnter()
+        {
+            _reopenAfterSingleplayerMenu = false;
+            _noModalSinceTicks = -1.0;
+            _window = null;
+            _isClosing = false;
+        }
+
         /// <summary>Called from ReturnToMainMenuPrefix so no dangling modal reference remains.</summary>
         public static void ForceHideWithoutStopping()
         {
@@ -339,7 +382,8 @@ namespace TABCoopMod.UI
                     else
                     {
                         double nowLobby = DXHelper_Environment.Ticks;
-                        if (nowLobby - _lastLobbyStatusRefreshTicks >= 700.0 || nowLobby < _lastLobbyStatusRefreshTicks)
+                        double refreshIntervalMs = CoopSessionManager.IsClientReceivingSnapshot ? 250.0 : 700.0;
+                        if (nowLobby - _lastLobbyStatusRefreshTicks >= refreshIntervalMs || nowLobby < _lastLobbyStatusRefreshTicks)
                         {
                             _lastLobbyStatusRefreshTicks = nowLobby;
                             _needsRefresh = true;
@@ -473,14 +517,22 @@ namespace TABCoopMod.UI
             ModLogger.Info($"[CoopLobbyWindow] Layout OContent size: {cw:F1}x{ch:F1} (Unit={u:F3})");
 
             // All children inside OContent use parent-relative coordinates (never AreaInPixels!).
-            _identityLabel = CreateTextBox(0f, 0f, cw, 28f * u, 11.5f * u, FontStyle.Bold, Color.Khaki,
+            _identityLabel = CreateTextBox(0f, 0f, cw, 22f * u, 11f * u, FontStyle.Bold, Color.Khaki,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             content.AddObject(_identityLabel);
 
-            var divider = CreateSolidBox(0f, 32f * u, cw, Math.Max(1f, 2f * u), BorderGoldColor, Color.Transparent, 0f);
+            _connLine1 = CreateTextBox(0f, 22f * u, cw, 18f * u, 9.5f * u, FontStyle.Regular, Color.LightSteelBlue,
+                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+            content.AddObject(_connLine1);
+
+            _connLine2 = CreateTextBox(0f, 40f * u, cw, 18f * u, 9.5f * u, FontStyle.Regular, Color.LightSteelBlue,
+                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+            content.AddObject(_connLine2);
+
+            var divider = CreateSolidBox(0f, 60f * u, cw, Math.Max(1f, 2f * u), BorderGoldColor, Color.Transparent, 0f);
             content.AddObject(divider);
 
-            float bodyY = 44f * u;
+            float bodyY = 66f * u;
             float bodyH = ch - bodyY;
             float gap = 28f * u;
             float leftW = cw * 0.54f;
@@ -542,6 +594,9 @@ namespace TABCoopMod.UI
             });
             _entryView.AddObject(_btnCreateSteam);
 
+            // Both sides dropped the v0.2.11 "Steam 房间" description block (精简大厅 UI): fork to make
+            // room for its LAN button column, upstream to tighten the same column. Keep the tighter
+            // fork spacing so the LAN create/join/rejoin rows below still fit inside bodyH.
             float secondBtnY = 40f * u + _btnCreateSteam.Height + 12f * u;
             _btnCreateLoopback = CreateNativeButton("创建本地测试房间", padLeft, secondBtnY, 0, () =>
             {
@@ -560,24 +615,13 @@ namespace TABCoopMod.UI
             });
             _entryView.AddObject(_btnCreateLoopback);
 
-            // Third option: native LAN room (accepts connections from other machines).
-            float thirdBtnY = secondBtnY + _btnCreateLoopback.Height + 12f * u;
-            _btnCreateLan = CreateNativeButton("创建局域网房间", padLeft, thirdBtnY, 20, () =>
-            {
-                _entryStatusMessage = string.Empty;
-                try
-                {
-                    CoopSessionManager.StartHostSessionLan();
-                    RefreshUI();
-                    PromptForFirewallIfNeeded();
-                }
-                catch (Exception ex)
-                {
-                    _entryStatusMessage = $"端口 27099 启动失败（可能已有房主在运行）: {ex.Message}";
-                    CoopSessionManager.StopSession();
-                    RefreshUI();
-                }
-            });
+            // LAN / frp TCP room (same wire protocol, host listens on 0.0.0.0 / ::).
+            // v0.2.13 compact left column + fork firewall prompt: CreateLanRoomClicked asks for the
+            // listen port (remembers it via LanEndpointStore) then opens the dual-stack listener and
+            // offers the Windows Firewall rule, because a blocked inbound port looks exactly like
+            // "host offline" to the teammate.
+            float hostLanBtnY = secondBtnY + _btnCreateLoopback.Height + 12f * u;
+            _btnCreateLan = CreateNativeButton("创建局域网房间", padLeft, hostLanBtnY, 20, CreateLanRoomClicked);
             _entryView.AddObject(_btnCreateLan);
 
             // Right column: Probe & Join
@@ -604,7 +648,23 @@ namespace TABCoopMod.UI
             _btnProbeLan = CreateNativeButton("测试局域网房主连通性", rightX, probeLanBtnY, 0, ProbeLanHostClicked, smallFont: true);
             _entryView.AddObject(_btnProbeLan);
 
-            float refreshBtnY = probeLanBtnY + _btnProbeLan.Height + 10f * u;
+            // v0.2.13: "加入上次" reuses the endpoint cached by Core/LanEndpointStore.cs. Placed on the
+            // client column (fork moved the join button there) right under the connectivity probe.
+            float joinLastY = probeLanBtnY + _btnProbeLan.Height + 10f * u;
+            _btnJoinLast = CreateNativeButton("加入上次", rightX, joinLastY, 0, JoinLastLanRoomClicked, smallFont: true);
+            _entryView.AddObject(_btnJoinLast);
+
+            // v0.2.13 reads "上次地址" on the same row as [加入上次]; fork's client column is narrower
+            // than upstream's host column, so anchor it right of the button and clamp the width.
+            float lastTextX = rightX + Math.Max(118f * u, _btnJoinLast.Width + 8f * u);
+            float lastTextW = rightX + rightW - lastTextX;
+            if (lastTextW < 120f * u) lastTextW = 120f * u;
+            _lastLanAddressText = CreateTextBox(lastTextX, joinLastY, lastTextW, _btnJoinLast.Height,
+                9f * u, FontStyle.Regular, Color.Silver, ContentAlignment.MiddleLeft,
+                Color.Transparent, Color.Transparent, 0f);
+            _entryView.AddObject(_lastLanAddressText);
+
+            float refreshBtnY = joinLastY + _btnJoinLast.Height + 26f * u;
             _btnRefreshProbe = CreateNativeButton("刷新本地探测", rightX, refreshBtnY, 0, () =>
             {
                 _entryStatusMessage = string.Empty;
@@ -612,6 +672,15 @@ namespace TABCoopMod.UI
                 RefreshUI();
             }, smallFont: true);
             _entryView.AddObject(_btnRefreshProbe);
+
+            // v0.2.13 trimmed the base "Steam 好友联机" hint block (移除提示块 → 精简) to make room for
+            // the LAN rows; fork had dropped it outright for the same reason. Keep the upstream
+            // trimmed version — it still fits above the status line at bodyH - 32.
+            float tipY = refreshBtnY + _btnRefreshProbe.Height + 14f * u;
+            var joinTip = CreateTextBox(rightX, tipY, rightW, 46f * u, 10f * u, FontStyle.Regular, Color.LightSteelBlue,
+                ContentAlignment.MiddleLeft, PanelBgColor, BorderDimColor, 1f);
+            joinTip.Text = "  Steam 好友联机：\n  接受邀请后自动进入等候房间。";
+            _entryView.AddObject(joinTip);
 
             _entryMessageText = CreateTextBox(0f, bodyH - 32f * u, rightX + rightW, 28f * u,
                 10.5f * u, FontStyle.Bold, Color.OrangeRed, ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
@@ -638,20 +707,35 @@ namespace TABCoopMod.UI
                 var swatch = CreateSolidBox(2f * u, 2f * u, 8f * u, slotH - 4f * u, SlotColors[i], Color.Transparent, 0f);
                 bg.AddObject(swatch);
 
-                var nameLbl = CreateTextBox(18f * u, 0f, leftW - 145f * u, slotH, 11.5f * u, FontStyle.Bold, Color.WhiteSmoke,
+                var nameLbl = CreateTextBox(18f * u, 0f, leftW - 196f * u, slotH, 11.5f * u, FontStyle.Bold, Color.WhiteSmoke,
                     ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
                 bg.AddObject(nameLbl);
 
-                var badgeLbl = CreateTextBox(leftW - 125f * u, 0f, 115f * u, slotH, 10.5f * u, FontStyle.Bold, Color.Gray,
+                var badgeLbl = CreateTextBox(leftW - 174f * u, 0f, 92f * u, slotH, 10.5f * u, FontStyle.Bold, Color.Gray,
                     ContentAlignment.MiddleRight, Color.Transparent, Color.Transparent, 0f);
                 bg.AddObject(badgeLbl);
+
+                byte targetSlot = (byte)(i + 1);
+                var swapBtn = CreateCompactButton(
+                    "移至此",
+                    leftW - 76f * u,
+                    6f * u,
+                    68f * u,
+                    slotH - 12f * u,
+                    9.5f * u,
+                    Color.FromArgb(225, 28, 42, 58),
+                    BorderDimColor,
+                    Color.WhiteSmoke,
+                    () => CoopSessionManager.RequestSeatSwap(targetSlot));
+                bg.AddObject(swapBtn);
 
                 _slots[i] = new PlayerSlotRow
                 {
                     Background = bg,
                     Swatch = swatch,
                     NameLabel = nameLbl,
-                    RoleBadge = badgeLbl
+                    RoleBadge = badgeLbl,
+                    SwapButton = swapBtn
                 };
             }
 
@@ -907,8 +991,7 @@ namespace TABCoopMod.UI
             if (_window == null || _isClosing) return;
 
             bool inSession = CoopSessionManager.IsSessionActive;
-            SetDynamicText(_identityLabel, BuildIdentityLine(inSession),
-                textColor: inSession ? Color.SpringGreen : Color.Khaki);
+            RefreshHeaderAndConnections(inSession);
 
             _entryView.Visible = !inSession;
             _roomView.Visible = inSession;
@@ -925,10 +1008,21 @@ namespace TABCoopMod.UI
 
         private static void RefreshEntryView()
         {
+            LanEndpointStore.EnsureLoaded();
             GameBridge.SetZXButtonSteamText(_btnCreateSteam, "创建 Steam 房间");
             GameBridge.SetZXButtonSteamText(_btnCreateLoopback, "创建本地测试房间");
             GameBridge.SetZXButtonSteamText(_btnCreateLan, "创建局域网房间");
+            // fork keeps the trailing ellipsis (the button opens an IP input dialog).
             GameBridge.SetZXButtonSteamText(_btnJoinLan, "加入局域网房间…");
+            GameBridge.SetZXButtonSteamText(_btnJoinLast, "加入上次");
+
+            string lastAddress = LanEndpointStore.LastJoinAddress;
+            bool hasLastAddress = !string.IsNullOrWhiteSpace(lastAddress);
+            if (_btnJoinLast != null)
+                _btnJoinLast.Enabled = hasLastAddress;
+            SetDynamicText(_lastLanAddressText,
+                hasLastAddress ? $"上次地址: {lastAddress}" : "上次地址: 无",
+                textColor: hasLastAddress ? Color.LightGreen : Color.Silver);
 
             var probe = _lastProbe;
             if (probe != null && probe.IsOnline)
@@ -973,13 +1067,19 @@ namespace TABCoopMod.UI
             string modeTitle = isMultiFaction ? "独立基地合作 (M4)" : "执政官共控模式";
             SetDynamicText(_rosterHeaderText, $"房间成员 ({peers.Count} / 3) — {modeTitle}");
 
+            byte localSlot = CoopSessionManager.GetFactionSlotForTransportId(localId);
+            bool canSwapSeat = CoopSessionManager.IsSessionActive
+                && !CoopSessionManager.IsInSyncedLevel
+                && CoopSessionManager.RoomPhase == LobbyRoomPhase.InLobby
+                && localId != 0;
+
             for (int i = 0; i < 3; i++)
             {
-                byte slotPlayerId = (byte)(i + 1);
+                byte slotFactionId = (byte)(i + 1);
                 PeerInfo match = null;
                 foreach (var p in peers)
                 {
-                    if (p.PlayerId == slotPlayerId) { match = p; break; }
+                    if (p != null && p.EffectiveFactionSlot == slotFactionId) { match = p; break; }
                 }
 
                 var row = _slots[i];
@@ -990,7 +1090,7 @@ namespace TABCoopMod.UI
                     SetSolidBoxColors(row.Background, SlotBgActiveColor, isMe ? SlotColors[i] : BorderGoldColor);
                     SetSolidBoxColors(row.Swatch, SlotColors[i], Color.Transparent);
 
-                    SetDynamicText(row.NameLabel, $"P{slotPlayerId} · {match.PlayerName}{(isMe ? " (我)" : "")}",
+                    SetDynamicText(row.NameLabel, $"P{slotFactionId} · {match.PlayerName}{(isMe ? " (我)" : "")}",
                         textColor: Color.WhiteSmoke);
 
                     if (isSlotHost)
@@ -1005,15 +1105,47 @@ namespace TABCoopMod.UI
                     {
                         SetDynamicText(row.RoleBadge, "○ 未准备", textColor: Color.Orange);
                     }
+
+                    if (row.SwapButton != null)
+                    {
+                        row.SwapButton.Visible = canSwapSeat && !isMe;
+                        if (row.SwapButton.Visible)
+                        {
+                            SetCompactButtonStyle(
+                                row.SwapButton,
+                                "互换",
+                                Color.FromArgb(225, 28, 42, 58),
+                                Color.FromArgb(240, 46, 72, 100),
+                                BorderGoldColor,
+                                Color.Gold,
+                                Color.WhiteSmoke);
+                        }
+                    }
                 }
                 else
                 {
                     SetSolidBoxColors(row.Background, SlotBgEmptyColor, BorderDimColor);
                     SetSolidBoxColors(row.Swatch, Color.FromArgb(90, SlotColors[i]), Color.Transparent);
 
-                    SetDynamicText(row.NameLabel, $"P{slotPlayerId} · 空位（等待玩家加入）",
+                    SetDynamicText(row.NameLabel, $"P{slotFactionId} · 空位（等待玩家加入）",
                         textColor: Color.DimGray);
                     SetDynamicText(row.RoleBadge, "空位", textColor: Color.DimGray);
+
+                    if (row.SwapButton != null)
+                    {
+                        row.SwapButton.Visible = canSwapSeat && slotFactionId != localSlot;
+                        if (row.SwapButton.Visible)
+                        {
+                            SetCompactButtonStyle(
+                                row.SwapButton,
+                                "移至此",
+                                Color.FromArgb(225, 28, 42, 58),
+                                Color.FromArgb(240, 46, 72, 100),
+                                BorderDimColor,
+                                Color.Gold,
+                                Color.LightGray);
+                        }
+                    }
                 }
             }
 
@@ -1076,7 +1208,17 @@ namespace TABCoopMod.UI
                 GameBridge.SetZXButtonSteamHue(_btnHostLoadSave, (canStart && hasSaves) ? -30 : 0);
                 GameBridge.SetZXButtonSteamHue(_btnHostNewSurvival, canStart ? -30 : 0);
                 GameBridge.SetZXButtonSteamHue(_btnHostCustomMap, canStart ? -30 : 0);
-                SetDynamicText(_roomCodeText, $"房间码: {BuildRoomCode()}", textColor: Color.LightSkyBlue);
+                // fork: host-side always-visible room code (host:port, VPN/Radmin adapter first).
+                // v0.2.13 note: the port now comes from the live transport's ListenPort, so a host
+                // that picked a custom port shares the code its listener is actually on.
+                string roomCodeLine = $"房间码: {BuildRoomCode()}";
+                if (CoopSessionManager.IsLanSession)
+                {
+                    string fw = LocalTcpLoopbackTransport.FirewallStatus;
+                    if (!string.IsNullOrEmpty(fw) && fw != "未检测")
+                        roomCodeLine += $"  |  防火墙: {fw}";
+                }
+                SetDynamicText(_roomCodeText, roomCodeLine, textColor: Color.LightSkyBlue);
 
                 EnsureComboBoxThemeApplied();
                 _suppressComboEvents = true;
@@ -1348,6 +1490,14 @@ namespace TABCoopMod.UI
                 return;
             }
 
+            if (CoopSessionManager.TryGetSnapshotProgressUiState(out var snapUi) && snapUi.Active)
+            {
+                SetDynamicText(_roomStatusBanner,
+                    $"{snapUi.Title} — {snapUi.Detail}",
+                    textColor: Color.Cyan, borderColor: Color.DeepSkyBlue);
+                return;
+            }
+
             if (CoopSessionManager.RoomPhase == LobbyRoomPhase.HostLoadingLevel)
             {
                 SetDynamicText(_roomStatusBanner,
@@ -1363,7 +1513,7 @@ namespace TABCoopMod.UI
                 borderColor: meReady ? Color.SpringGreen : Color.Orange);
         }
 
-        private static string BuildIdentityLine(bool inSession)
+        private static void RefreshHeaderAndConnections(bool inSession)
         {
             string persona = "本地玩家";
             string steamTag = "未连接 Steam";
@@ -1377,20 +1527,128 @@ namespace TABCoopMod.UI
 
             if (!inSession)
             {
-                return $"当前玩家: {persona} ({steamTag})   |   状态: 未加入房间";
+                SetDynamicText(_identityLabel, $"当前玩家: {persona} ({steamTag})   |   状态: 未加入房间",
+                    textColor: Color.Khaki);
+                if (_connLine1 != null) _connLine1.Visible = false;
+                if (_connLine2 != null) _connLine2.Visible = false;
+                return;
             }
 
-            string mode = CoopSessionManager.IsLanSession
-                ? "局域网"
-                : (CoopSessionManager.IsLocalLoopbackSession ? "本地回环" : "Steam P2P");
-            var diag = CoopSessionManager.Transport as ITransportDiagnostics;
-            string pathText = diag != null ? diag.ActivePathSummary : mode;
-            double showRtt = (diag != null && diag.ActiveDirectRttMs > 0.0)
-                ? diag.ActiveDirectRttMs
+            // v0.2.12 header layout wins (upstream): faction-slot role + 全房同步缓冲 + per-peer
+            // 链路延迟 lines rendered through FormatConnectionLine into _connLine1/_connLine2.
+            // fork's own contribution (LAN 链路摘要 + 本机 RTT readout) is re-attached on top of it:
+            // ActivePathSummary is what proves *which* address the LAN listener actually bound
+            // (0.0.0.0 / [v6]), and CurrentSmoothedRttMs is the number the adaptive-delay tuner uses.
+            byte mySlot = CoopSessionManager.GetFactionSlotForTransportId(CoopSessionManager.Transport.LocalPlayerId);
+            string role = CoopSessionManager.Transport.IsHost ? $"房主 P{mySlot}" : $"客机 P{mySlot}";
+            var snapshots = CoopSessionManager.GetRoomPeerConnectionSnapshots();
+            int delayTicks = CoopSessionManager.InputDelayTicks;
+            int delayMs = (int)Math.Round(delayTicks * Determinism.LockstepClock.MsPerLogicTick);
+
+            var selfDiag = CoopSessionManager.Transport as ITransportDiagnostics;
+            double selfRtt = (selfDiag != null && selfDiag.ActiveDirectRttMs > 0.0)
+                ? selfDiag.ActiveDirectRttMs
                 : CoopSessionManager.CurrentSmoothedRttMs;
-            string rttText = showRtt > 0.0 ? $"{showRtt:F0}ms" : "--";
-            string role = CoopSessionManager.Transport.IsHost ? "房主 P1" : $"客机 P{CoopSessionManager.Transport.LocalPlayerId}";
-            return $"当前玩家: {persona}  |  角色: {role}  |  链路: {pathText}  |  RTT: {rttText}";
+            string selfRttText = selfRtt > 0.0 ? $"{selfRtt:F0}ms" : "--";
+
+            if (snapshots.Count == 0)
+            {
+                string modeLabel = CoopSessionManager.IsLanSession
+                    ? "局域网 TCP"
+                    : (CoopSessionManager.IsLocalLoopbackSession ? "本地回环" : "Steam P2P");
+                string selfPath = selfDiag != null ? TranslatePathSummary(selfDiag.ActivePathSummary) : modeLabel;
+                SetDynamicText(_identityLabel,
+                    $"当前玩家: {persona}  |  角色: {role}  |  模式: {modeLabel}  |  链路: {selfPath}  |  RTT: {selfRttText}",
+                    textColor: Color.SpringGreen);
+                if (_connLine1 != null)
+                {
+                    _connLine1.Visible = true;
+                    SetDynamicText(_connLine1, "链路状态: 等待客机加入后探测直连/中继方式与推算实际延迟...",
+                        textColor: Color.Silver);
+                }
+                if (_connLine2 != null) _connLine2.Visible = false;
+                return;
+            }
+
+            string roomSyncNote = snapshots.Count >= 2 ? $"{delayTicks}t ({delayMs}ms, 3人协同)" : $"{delayTicks}t ({delayMs}ms)";
+            // fork: the self link/RTT read-out stays on the identity line — the per-peer lines below
+            // only cover 客机↔房主, and the host has no peer line for its own bound endpoint.
+            string selfPathTag = selfDiag != null
+                ? $"  |  链路: {TranslatePathSummary(selfDiag.ActivePathSummary)}  |  RTT: {selfRttText}"
+                : string.Empty;
+            SetDynamicText(_identityLabel,
+                $"当前玩家: {persona}  |  角色: {role}  |  全房同步缓冲: {roomSyncNote}{selfPathTag}",
+                textColor: Color.SpringGreen);
+
+            if (_connLine1 != null)
+            {
+                _connLine1.Visible = true;
+                FormatConnectionLine(_connLine1, snapshots[0], snapshots.Count);
+            }
+            if (_connLine2 != null)
+            {
+                if (snapshots.Count >= 2)
+                {
+                    _connLine2.Visible = true;
+                    FormatConnectionLine(_connLine2, snapshots[1], snapshots.Count);
+                }
+                else
+                {
+                    _connLine2.Visible = false;
+                }
+            }
+        }
+
+        private static void FormatConnectionLine(DXTextObject target, CoopSessionManager.RoomPeerLinkSnapshot snap, int clientCount)
+        {
+            string pathZh = TranslatePathSummary(snap.PathSummary);
+            string delayText = snap.EstimatedActualDelayMs >= 0.0
+                ? $"推算实际延迟: ~{snap.EstimatedActualDelayMs:F0}ms (链路RTT {snap.RawRttMs:F0}ms)"
+                : "推算实际延迟: 探测中...";
+
+            Color color = snap.EstimatedActualDelayMs < 0.0
+                ? Color.LightSteelBlue
+                : (snap.EstimatedActualDelayMs <= 115.0
+                    ? Color.SpringGreen
+                    : (snap.EstimatedActualDelayMs <= 210.0 ? Color.Gold : Color.OrangeRed));
+
+            string bulkTag = string.Empty;
+            if (snap.BulkKbps > 0)
+            {
+                string speedStr = snap.BulkKbps >= 1024
+                    ? $"{snap.BulkKbps / 1024.0:F1}MB/s"
+                    : $"{snap.BulkKbps}KB/s";
+                bool splitPath = !string.IsNullOrEmpty(snap.BulkPathSummary)
+                    && !string.Equals(snap.BulkPathSummary, snap.PathSummary, StringComparison.Ordinal);
+                bulkTag = splitPath
+                    ? $"  |  存档通道: {TranslatePathSummary(snap.BulkPathSummary)} ({speedStr})"
+                    : $"  |  存档测速: {speedStr}";
+            }
+
+            string text = $"  P{snap.PlayerId} ({snap.PlayerName}) ↔ 房主: {pathZh}  |  {delayText}{bulkTag}";
+            SetDynamicText(target, text, textColor: color);
+        }
+
+        private static string TranslatePathSummary(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "探测中";
+            if (raw.StartsWith("Direct ", StringComparison.Ordinal))
+                return "UDP直连 (" + raw.Substring("Direct ".Length) + ")";
+            if (raw == "Steam Relay") return "Steam 中继 (Relay)";
+            if (raw == "Steam Direct") return "Steam 直连 (P2P)";
+            if (raw == "Steam Connecting") return "Steam 连接中...";
+            if (raw == "Steam Idle") return "Steam 待握手";
+            if (raw.StartsWith("Local Loopback", StringComparison.Ordinal))
+                return raw.Replace("Local Loopback", "本地回环");
+            if (raw.StartsWith("LAN TCP", StringComparison.Ordinal))
+                return raw.Replace("LAN TCP", "局域网 TCP");
+            // Defensive: the fork label for the same state was "LAN (ip:port)"; INetworkTransport is
+            // converging on the upstream "LAN TCP (...)" wording, translate both so the lobby never
+            // shows a raw English prefix if one side's string is still in flight.
+            if (raw.StartsWith("LAN (", StringComparison.Ordinal))
+                return raw.Replace("LAN (", "局域网 (");
+            // fork: IPv6 端点在链路摘要里以 "[240e::1]:27099" 形式出现，不做额外翻译。
+            return raw;
         }
 
         private static void OpenHostSingleplayerMenu(string hostHint, Func<bool> openMenuAction, bool rollSeed)
@@ -1494,21 +1752,39 @@ namespace TABCoopMod.UI
             return sb.ToString();
         }
 
+        /// <summary>
+        /// Client-side LAN join dialog. Merged from both sides:
+        /// - upstream v0.2.13: endpoint comes from TABCOOP_LAN_JOIN / <see cref="LanEndpointStore"/>
+        ///   and accepts "IP 或 域名:端口" (frp/nps relay hosts), saving it back on success;
+        /// - fork: clipboard prefill (one-paste join of the host's room code), the 169.254 / fe80
+        ///   dead-address guards, and the per-machine address summary in the dialog body.
+        /// Both go through CoopSessionManager.JoinSessionLan so the transport gets IsLanMode=true.
+        /// </summary>
         private static void JoinLanRoomClicked()
         {
             _entryStatusMessage = string.Empty;
-            string suggested = string.Empty;
+            LanEndpointStore.EnsureLoaded();
+            string suggested = Environment.GetEnvironmentVariable("TABCOOP_LAN_JOIN");
 
-            // Prefill priority: clipboard (so a teammate can paste the host's copied room code),
-            // then the best physical adapter's IPv4 subnet (host part stripped) as a fallback.
-            string clip = TryGetClipboardText();
-            if (!string.IsNullOrWhiteSpace(clip))
+            // Clipboard before the remembered address: the fork flow is "host copies 房间码,
+            // client clicks 加入局域网房间 and pastes with one Ctrl+V". The remembered endpoint
+            // stays reachable through [加入上次] + the 上次地址 read-out below.
+            if (string.IsNullOrWhiteSpace(suggested))
             {
-                string c = clip.Trim();
-                if (c.Length >= 7)
+                string clip = TryGetClipboardText();
+                if (!string.IsNullOrWhiteSpace(clip))
                 {
-                    suggested = c;
+                    string c = clip.Trim();
+                    if (c.Length >= 7)
+                    {
+                        suggested = c;
+                    }
                 }
+            }
+
+            if (string.IsNullOrWhiteSpace(suggested))
+            {
+                suggested = LanEndpointStore.LastJoinAddress;
             }
 
             if (string.IsNullOrEmpty(suggested))
@@ -1521,6 +1797,10 @@ namespace TABCoopMod.UI
                     if (dot > 0) suggested = suggested.Substring(0, dot + 1);
                 }
             }
+            if (string.IsNullOrEmpty(suggested))
+            {
+                suggested = "127.0.0.1:" + LocalTcpLoopbackTransport.DefaultPort;
+            }
 
             string hint = BuildJoinDialogHint();
 
@@ -1528,7 +1808,8 @@ namespace TABCoopMod.UI
             {
                 GameBridge.ShowInputBoxMessageBox(
                     "加入局域网房间",
-                    $"请输入房主的 IP（默认端口 {LocalTcpLoopbackTransport.DefaultPort}）\n" +
+                    $"请输入房主地址（IP 或域名:端口，默认端口 {LocalTcpLoopbackTransport.DefaultPort}）\n" +
+                    "例如 192.168.1.10:27099、xxx.sakurafrp.com:37099\n" +
                     "同一局域网: 192.168.1.100 或 192.168.1.100:27099\n" +
                     "异地联机: 240e:345:6789:abcd:1234:5678:9abc:def0\n" +
                     "         （IPv6 带端口要加方括号 [240e::1]:27099）\n" +
@@ -1560,6 +1841,8 @@ namespace TABCoopMod.UI
                         try
                         {
                             CoopSessionManager.JoinSessionLan(target);
+                            // v0.2.13: cache it so [加入上次] can rejoin without typing.
+                            LanEndpointStore.SaveLastJoin(target);
                             _entryStatusMessage = $"正在连接房主 {target} …";
                         }
                         catch (Exception ex)
@@ -1602,7 +1885,9 @@ namespace TABCoopMod.UI
         /// </summary>
         private static void PromptForFirewallIfNeeded()
         {
-            int port = LocalTcpLoopbackTransport.DefaultPort;
+            // v0.2.13 lets the host pick the listen port, so the rule must target the live
+            // transport's ListenPort, not the hardcoded default.
+            int port = CurrentLanListenPort();
             if (LocalTcpLoopbackTransport.FirewallRuleExists(port))
             {
                 return;
@@ -1727,6 +2012,75 @@ namespace TABCoopMod.UI
             }
         }
 
+        private static void CreateLanRoomClicked()
+        {
+            _entryStatusMessage = string.Empty;
+            LanEndpointStore.EnsureLoaded();
+            int defaultPort = LanEndpointStore.LastHostPort > 0
+                ? LanEndpointStore.LastHostPort
+                : LocalTcpLoopbackTransport.DefaultPort;
+            string envPortText = Environment.GetEnvironmentVariable("TABCOOP_LAN_PORT");
+            if (int.TryParse(envPortText, out int envPort) && envPort > 0 && envPort <= 65535)
+                defaultPort = envPort;
+            GameBridge.ShowInputBox(
+                "创建局域网房间",
+                "请输入监听端口（默认 27099；frp/nps 请映射这个 TCP 端口）：",
+                defaultPort.ToString(),
+                text =>
+                {
+                    if (!int.TryParse((text ?? string.Empty).Trim(), out int port) || port <= 0 || port > 65535)
+                    {
+                        _entryStatusMessage = "端口无效，请输入 1~65535。";
+                        RefreshUI();
+                        return;
+                    }
+
+                    try
+                    {
+                        // v0.2.13 port-prompt + remembering, on the fork LAN host path so the
+                        // listener is dual-stack (IPv4 + IPv6) and the firewall offer fires.
+                        CoopSessionManager.StartHostSessionLan(port);
+                        LanEndpointStore.SaveLastHostPort(port);
+                        RefreshUI();
+                        PromptForFirewallIfNeeded();
+                    }
+                    catch (Exception ex)
+                    {
+                        _entryStatusMessage = $"创建局域网房间失败: {ex.Message}";
+                        CoopSessionManager.StopSession();
+                        RefreshUI();
+                    }
+                },
+                maxLength: 5);
+        }
+
+        private static void JoinLastLanRoomClicked()
+        {
+            _entryStatusMessage = string.Empty;
+            LanEndpointStore.EnsureLoaded();
+            string target = LanEndpointStore.LastJoinAddress;
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                _entryStatusMessage = "还没有可用的上次地址，请先手动加入一次局域网房间。";
+                RefreshUI();
+                return;
+            }
+
+            try
+            {
+                // Same LAN transport path as a manual join, so [加入上次] gets IsLanMode=true
+                // (dual-stack connect + IPv6 endpoint parsing) instead of the loopback overload.
+                CoopSessionManager.JoinSessionLan(target);
+                RefreshUI();
+            }
+            catch (Exception ex)
+            {
+                _entryStatusMessage = $"连接上次房间失败: {ex.Message}";
+                CoopSessionManager.StopSession();
+                RefreshUI();
+            }
+        }
+
         private static void InviteSteamClicked()
         {
             if (CoopSessionManager.UnwrapTransport() is SteamP2PTransport steamTrans)
@@ -1775,10 +2129,25 @@ namespace TABCoopMod.UI
             RefreshUI();
         }
 
+        /// <summary>
+        /// Port the live LAN listener is on. v0.2.13 lets the host pick the listen port, so the
+        /// shared room code and the firewall rule must follow the transport's upstream
+        /// <c>ListenPort</c> property instead of the hardcoded default.
+        /// </summary>
+        private static int CurrentLanListenPort()
+        {
+            if (CoopSessionManager.UnwrapTransport() is LocalTcpLoopbackTransport lan
+                && lan.IsLanMode && lan.ListenPort > 0 && lan.ListenPort <= 65535)
+            {
+                return lan.ListenPort;
+            }
+            return LocalTcpLoopbackTransport.DefaultPort;
+        }
+
         /// <summary>Builds the shareable "room code" string (host:port).</summary>
         private static string BuildRoomCode()
         {
-            int port = LocalTcpLoopbackTransport.DefaultPort;
+            int port = CurrentLanListenPort();
 
             // 1) 虚拟网卡（Radmin / ZeroTier / Hamachi 等 VPN）地址优先：这是点对点组网地址，
             //    对加入了同一个虚拟网络的队友一定可达 —— 即使双方物理上异地、隔了 CGNAT/NAT。

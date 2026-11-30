@@ -1,4 +1,4 @@
-# TABCoopMod — LAN 版构建脚本
+﻿# TABCoopMod — LAN 版构建脚本
 #
 # 用途：在本机一键还原依赖并编译出 TABCoopMod.dll（含局域网联机功能）。
 #
@@ -121,7 +121,7 @@ function Test-DllString([byte[]]$haystack, [string]$needle) {
 }
 
 Write-Host '== LAN feature strings:'
-foreach ($s in @('0.2.11-LAN', '创建局域网房间', '加入局域网房间', '局域网房间监听',
+foreach ($s in @('0.2.16-LAN', '创建局域网房间', '加入局域网房间', '局域网房间监听',
                  'IsLanSession', 'CoopTransportMode', 'GetLocalIPv4Addresses',
                  'ShowInputBoxMessageBox')) {
     Write-Host ("   {0,-26} {1}" -f $s, (Test-DllString $bytes $s))

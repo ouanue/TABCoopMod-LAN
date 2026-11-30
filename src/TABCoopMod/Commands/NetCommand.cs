@@ -22,9 +22,11 @@ namespace TABCoopMod.Commands
         SetGameSpeed = 7,        // GameSpeed multiplier change
         MayorVoteOrSelect = 8,   // Mayor selection (0 = left male, 1 = right female)
         TransferResource = 9,    // Market-unlocked ally resource transfer (20% fee, 0% with CoopMayor_ZeroTransferFee)
-        WonderContribute = 10,   // Functional Wonder 2-phase crowdfunding contribution
-        WonderWithdraw = 11,     // Functional Wonder 2-phase crowdfunding withdrawal (while funding phase open)
-        TestTriggerFinalSwarm = 12 // Test-harness synced FinalSwarm wave trigger for multiplayer benchmarks
+        WonderContribute = 10,     // Functional Wonder 2-phase crowdfunding contribution
+        WonderWithdraw = 11,       // Functional Wonder 2-phase crowdfunding withdrawal (while funding phase open)
+        TestTriggerFinalSwarm = 12,// Test-harness synced FinalSwarm wave trigger for multiplayer benchmarks
+        TestForcePlaceBuilding = 13,// Test-harness synced instant building placement bypassing tech/upkeep gates
+        PickupItem = 14            // Idempotent lockstep PickableItem consumption across peers
     }
 
     /// <summary>
@@ -367,6 +369,15 @@ namespace TABCoopMod.Commands
         [ThreadStatic]
         public static byte ActiveCommandPlayerId;
 
+        private static volatile bool _pendingCommandPanelRefresh;
+
+        internal static bool ConsumePendingCommandPanelRefresh()
+        {
+            if (!_pendingCommandPanelRefresh) return false;
+            _pendingCommandPanelRefresh = false;
+            return true;
+        }
+
         private const double RejectLogCooldownMs = 3000.0;
         private static string _lastRejectKey;
         private static double _lastRejectLogMs = -10000.0;
@@ -407,6 +418,9 @@ namespace TABCoopMod.Commands
             byte prevPlayerId = ActiveCommandPlayerId;
             bool swappedLevelSysCc = false;
             DXEntity prevLevelSysCc = null;
+            bool swappedLevelStateCc = false;
+            DXEntity prevLevelStateCc = null;
+            Point? prevLevelStateCcCell = null;
             bool pushedRngScope = false;
             // The local build cursor writes a temporary +1 into the SHARED power-grid counter array
             // for the hovered cell. That preview bonus must not leak into the authoritative command
@@ -439,6 +453,7 @@ namespace TABCoopMod.Commands
                     prevLevelSysCc = GameBridge.GetLevelSysCurrentCommandCenter();
                     GameBridge.SetLevelSysCurrentCommandCenter(ownerCc);
                     swappedLevelSysCc = true;
+                    swappedLevelStateCc = GameBridge.SwapLevelStateCachedCC(ownerCc, out prevLevelStateCc, out prevLevelStateCcCell);
                 }
             }
 
@@ -469,6 +484,7 @@ namespace TABCoopMod.Commands
                 {
                     case NetCommandType.ExecuteCommand:
                         ExecuteSingleOrBatchCommand(netCmd);
+                        if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                         break;
 
                     case NetCommandType.GroupMoveOrPatrol:
@@ -477,14 +493,17 @@ namespace TABCoopMod.Commands
 
                     case NetCommandType.PlaceBuilding:
                         ExecutePlaceBuilding(netCmd);
+                        if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                         break;
 
                     case NetCommandType.CancelCurrentOrder:
                         ExecuteCancelCurrentOrder(netCmd);
+                        if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                         break;
 
                     case NetCommandType.CancelQueuedOrder:
                         ExecuteCancelQueuedOrder(netCmd);
+                        if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                         break;
 
                     case NetCommandType.SetPaused:
@@ -518,11 +537,18 @@ namespace TABCoopMod.Commands
                             if (netCmd.MayorId == TABCoopMod.Sync.FactionContextManager.CoopMayorZeroFeeId && TABCoopMod.Sync.FactionContextManager.IsInitialized)
                                 TABCoopMod.Sync.FactionContextManager.ZeroTransferFeeActive = true;
 
+                            if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive && TABCoopMod.Sync.FactionContextManager.IsInitialized)
+                                GameBridge.GrantMayorRewardsToOtherFactions(netCmd.MayorId, netCmd.PlayerId);
+
                             string mayorName = GameBridge.GetMayorNameById(netCmd.MayorId);
+                            string mfSuffix = (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                                && netCmd.MayorId != TABCoopMod.Sync.FactionContextManager.CoopMayorZeroFeeId)
+                                ? " (Self 100%, Allies 50%↑)"
+                                : string.Empty;
                             ShowBannerOutsideDet(
                                 string.IsNullOrEmpty(mayorName)
-                                    ? $"Player {netCmd.PlayerId} selected a mayor"
-                                    : $"Player {netCmd.PlayerId} selected mayor: {mayorName}",
+                                    ? $"Player {netCmd.PlayerId} selected a mayor{mfSuffix}"
+                                    : $"Player {netCmd.PlayerId} selected mayor: {mayorName}{mfSuffix}",
                                 Color.Gold, 2500);
                         }
                         break;
@@ -584,6 +610,16 @@ namespace TABCoopMod.Commands
                     case NetCommandType.TestTriggerFinalSwarm:
                         GameBridge.TriggerFinalSwarmEvents(out _, out _);
                         break;
+
+                    case NetCommandType.TestForcePlaceBuilding:
+                        ExecuteForcePlaceBuilding(netCmd);
+                        if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        break;
+
+                    case NetCommandType.PickupItem:
+                        ExecutePickupItem(netCmd);
+                        if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        break;
                 }
             }
             catch (Exception ex)
@@ -603,6 +639,9 @@ namespace TABCoopMod.Commands
                     else if (!hadShiftKey && inputKeys.Contains(DXKeys.Shift))
                         inputKeys.Remove(DXKeys.Shift);
                 }
+
+                if (swappedLevelStateCc)
+                    GameBridge.RestoreLevelStateCachedCC(prevLevelStateCc, prevLevelStateCcCell);
 
                 if (swappedLevelSysCc)
                     GameBridge.SetLevelSysCurrentCommandCenter(prevLevelSysCc);
@@ -648,14 +687,22 @@ namespace TABCoopMod.Commands
                 if (GameBridge.IsResourceSpendingCommand(cmd, executor) && !GameBridge.CanExecuteCommandOnEntity(cmd, executor))
                 {
                     string cmdName = cmd.GetType().Name;
-                    LogRejected($"exec:{cmdName}", $"[CommandExecutor] Rejected {cmdName} on {entityId}: CanExecute=false.");
+                    string innDiag = GameBridge.IsTheInnEntity(executor)
+                        ? $" (slot={netCmd.QueueSlotIndex}, innMercCount={GameBridge.GetTheInnMercenaryCount(executor)})"
+                        : string.Empty;
+                    string rejDiag = GameBridge.DescribeCommandRejection(cmd, executor);
+                    LogRejected($"exec:{cmdName}", $"[CommandExecutor] Rejected {cmdName} on {entityId}{innDiag}{rejDiag}: CanExecute=false.");
                     continue;
                 }
 
                 GameBridge.ExecuteCommandOnEntity(cmd, executor, target);
                 GameBridge.NotifyUnitCommandExecuted(executor, cmd);
                 if (slotSensitive)
+                {
                     GameBridge.FlushStartFramePostMethods();
+                    if (GameBridge.IsTheInnEntity(executor))
+                        _pendingCommandPanelRefresh = true;
+                }
             }
         }
 
@@ -762,7 +809,7 @@ namespace TABCoopMod.Commands
                     LogRejected($"bonus0:{netCmd.BuildingTypeName}", $"[CommandExecutor] Rejected bonus PlaceBuilding {netCmd.BuildingTypeName}: no remaining bonus charge.");
                     return;
                 }
-                if (!GameBridge.CanPlaceBuildingAtTarget(buildingType, netCmd.TargetPosition, netCmd.TargetSize, netCmd.TargetOrigin))
+                if (!GameBridge.CanPlaceBuildingAtTarget(buildingType, netCmd.TargetPosition, netCmd.TargetSize, netCmd.TargetOrigin, netCmd.PlayerId))
                 {
                     LogRejected($"bonusCell:{netCmd.BuildingTypeName}", $"[CommandExecutor] Rejected bonus PlaceBuilding {netCmd.BuildingTypeName}: target cells occupied or invalid.");
                     return;
@@ -803,7 +850,7 @@ namespace TABCoopMod.Commands
                 return;
             }
 
-            if (!GameBridge.CanPlaceBuildingAtTarget(buildingType, netCmd.TargetPosition, netCmd.TargetSize, netCmd.TargetOrigin))
+            if (!GameBridge.CanPlaceBuildingAtTarget(buildingType, netCmd.TargetPosition, netCmd.TargetSize, netCmd.TargetOrigin, netCmd.PlayerId))
             {
                 LogRejected($"buildCell:{netCmd.BuildingTypeName}", $"[CommandExecutor] Rejected PlaceBuilding {netCmd.BuildingTypeName} at ({netCmd.TargetPosition.X:F1},{netCmd.TargetPosition.Y:F1}): target cells occupied or invalid.");
                 return;
@@ -822,6 +869,75 @@ namespace TABCoopMod.Commands
             // Commit AddToScene() / replacement Destroy immediately so subsequent PlaceBuilding
             // commands in the same tick see occupied cells on DXWorldGrid.
             GameBridge.FlushStartFramePostMethods();
+        }
+
+        private static void ExecuteForcePlaceBuilding(NetCommand netCmd)
+        {
+            if (string.IsNullOrEmpty(netCmd.BuildingTypeName)) return;
+
+            Type buildingType = GameBridge.GameAssembly.GetType(netCmd.BuildingTypeName);
+            if (buildingType == null)
+            {
+                ModLogger.Warn($"[CommandExecutor] Unknown BuildingTypeName in force_place_building: {netCmd.BuildingTypeName}");
+                return;
+            }
+
+            ulong builderId = netCmd.ExecutorEntityIds.Length > 0 ? netCmd.ExecutorEntityIds[0] : 0UL;
+            object builder = builderId != 0UL ? DXGame.Current?.GetEntityByID(builderId) : null;
+            if (!IsLiveExecutableEntityForPlayer(builder, netCmd.PlayerId))
+            {
+                builder = TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                    ? TABCoopMod.Sync.FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(netCmd.PlayerId)
+                    : GameBridge.GetCommandCenterEntity();
+            }
+            if (!IsLiveExecutableEntityForPlayer(builder, netCmd.PlayerId)) return;
+
+            if (!GameBridge.CanPlaceBuildingAtTarget(buildingType, netCmd.TargetPosition, netCmd.TargetSize, netCmd.TargetOrigin, netCmd.PlayerId))
+            {
+                LogRejected($"forceBuildCell:{netCmd.BuildingTypeName}", $"[CommandExecutor] Rejected force_place_building {netCmd.BuildingTypeName} at ({netCmd.TargetPosition.X:F1},{netCmd.TargetPosition.Y:F1}): target cells occupied or invalid.");
+                return;
+            }
+
+            object target = BuildCommandTarget(netCmd);
+            byte prevSpawnOwner = FactionSpawnContext.ActiveSpawningOwner;
+            if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive && netCmd.PlayerId > 0)
+                FactionSpawnContext.ActiveSpawningOwner = netCmd.PlayerId;
+            try
+            {
+                object placed = GameBridge.PlaceBuilding(builder, target, buildingType, isBonus: false, instant: true, template: null);
+                GameBridge.FlushStartFramePostMethods();
+                if (placed is DXEntity placedEnt && TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive && netCmd.PlayerId > 0)
+                    TABCoopMod.Sync.FactionOwnershipTracker.SetOwner(placedEnt.ID, netCmd.PlayerId);
+                if (netCmd.InstantBuild && placed != null && GameBridge.IsTheInnEntity(placed))
+                    GameBridge.TriggerFastTheInnMercenaries(placed);
+                ModLogger.Info($"[CommandExecutor] ForcePlaceBuilding {netCmd.BuildingTypeName} (P{netCmd.PlayerId}) at ({netCmd.TargetPosition.X:F1},{netCmd.TargetPosition.Y:F1}) -> {(placed != null ? "OK" : "NULL")}");
+            }
+            finally
+            {
+                FactionSpawnContext.ActiveSpawningOwner = prevSpawnOwner;
+            }
+        }
+
+        private static void ExecutePickupItem(NetCommand netCmd)
+        {
+            var game = DXGame.Current;
+            if (game == null || netCmd.TargetEntityId == 0UL) return;
+
+            DXEntity pickable = game.GetEntityByID(netCmd.TargetEntityId);
+            if (pickable == null || pickable.Disposed || GameBridge.IsPickableAlreadyPicked(pickable))
+                return;
+
+            ulong pickerId = netCmd.ExecutorEntityIds != null && netCmd.ExecutorEntityIds.Length > 0
+                ? netCmd.ExecutorEntityIds[0]
+                : 0UL;
+            DXEntity picker = pickerId != 0UL ? game.GetEntityByID(pickerId) : null;
+            if (picker == null || picker.Disposed || !GameBridge.IsEntityAlive(picker))
+                return;
+
+            if (GameBridge.InvokePickableItemPick(pickable, picker))
+            {
+                GameBridge.FlushStartFramePostMethods();
+            }
         }
 
         private static void ExecuteCancelCurrentOrder(NetCommand netCmd)

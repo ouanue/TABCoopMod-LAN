@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using DXVision;
 using HarmonyLib;
 using TABCoopMod.Core;
@@ -367,6 +368,171 @@ namespace TABCoopMod.Determinism
             }
             return false;
         }
+
+        /// <summary>
+        /// Visual fog-visibility helper for CInvisibleWhenNotWatched: unlike vanilla's Point overload
+        /// (#=z4SfTR0oOSoLp(Point)), which ignores FogEnabled and ShowFullMap, this immediately treats
+        /// cells as watched when FogEnabled == false or ShowFullMap == true.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool IsCellWatchedForVisibility(object mapLayers, Point cell)
+        {
+            if (mapLayers == null)
+                return true;
+            if (_getFogEnabled != null && !_getFogEnabled(mapLayers))
+                return true;
+            if (GameBridge.GetLevelStateShowFullMap())
+                return true;
+            return _origIsWatched == null || _origIsWatched(mapLayers, cell);
+        }
+    }
+
+    /// <summary>
+    /// Fixes two vanilla visual-invisibility bugs in ZX.Components.CInvisibleWhenNotWatched with zero
+    /// per-tick Harmony wrapper overhead (pure IL Transpiler on #=zzHXxhbjNa0Zf):
+    /// 1. Vanilla's watched fade-in branch wrote `if (dXObject.Opacity == 0f) dXObject.Visible = false;`
+    ///    and never set `dXObject.Visible = true`, leaving any zombie whose Visible flag became false
+    ///    permanently invisible inside watched player territory.
+    /// 2. Vanilla called `#=z4SfTR0oOSoLp(Point)` which ignores `FogEnabled == false` / `ShowFullMap`.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CInvisibleWhenNotWatchedTickTranspiler
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
+            return t != null ? AccessTools.Method(t, ObfuscatedSymbols.Method_CInvisibleWhenNotWatched_OnUpdate, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            DeterministicFogWatchHelpers.EnsureInit();
+            MethodInfo mWatchPt = DeterministicFogWatchHelpers.MethodIsWatchedPoint;
+            MethodInfo mRepWatch = AccessTools.Method(typeof(DeterministicFogWatchHelpers), nameof(DeterministicFogWatchHelpers.IsCellWatchedForVisibility));
+            MethodInfo mSetOpacity = typeof(DXObject).GetProperty(nameof(DXObject.Opacity), BindingFlags.Public | BindingFlags.Instance)?.GetSetMethod(true);
+            MethodInfo mGetOpacity = typeof(DXObject).GetProperty(nameof(DXObject.Opacity), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(true);
+            MethodInfo mSetVisible = typeof(DXObject).GetProperty(nameof(DXObject.Visible), BindingFlags.Public | BindingFlags.Instance)?.GetSetMethod(true);
+
+            var list = new List<CodeInstruction>(instructions);
+            int replacedWatch = 0;
+            int fixedVisible = 0;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                var ins = list[i];
+                if (mWatchPt != null && mRepWatch != null
+                    && (ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Call)
+                    && Equals(ins.operand, mWatchPt))
+                {
+                    ins.opcode = OpCodes.Call;
+                    ins.operand = mRepWatch;
+                    replacedWatch++;
+                }
+            }
+
+            if (mSetOpacity != null && mGetOpacity != null && mSetVisible != null)
+            {
+                for (int i = 0; i + 7 < list.Count; i++)
+                {
+                    // Match watched fade-in tail right after dXObject.Opacity = Math.Min(1f, opacity + 0.09f):
+                    //   [i]   callvirt DXObject.set_Opacity
+                    //   [i+1] ldloc.0
+                    //   [i+2] callvirt DXObject.get_Opacity
+                    //   [i+3] ldc.r4 0.0
+                    //   [i+4] bne.un.s -> ret
+                    //   [i+5] ldloc.0
+                    //   [i+6] ldc.i4.0
+                    //   [i+7] callvirt DXObject.set_Visible
+                    if ((list[i].opcode == OpCodes.Callvirt || list[i].opcode == OpCodes.Call) && Equals(list[i].operand, mSetOpacity)
+                        && list[i + 1].opcode == OpCodes.Ldloc_0
+                        && (list[i + 2].opcode == OpCodes.Callvirt || list[i + 2].opcode == OpCodes.Call) && Equals(list[i + 2].operand, mGetOpacity)
+                        && list[i + 3].opcode == OpCodes.Ldc_R4
+                        && (list[i + 4].opcode == OpCodes.Bne_Un_S || list[i + 4].opcode == OpCodes.Bne_Un)
+                        && list[i + 5].opcode == OpCodes.Ldloc_0
+                        && list[i + 6].opcode == OpCodes.Ldc_I4_0
+                        && (list[i + 7].opcode == OpCodes.Callvirt || list[i + 7].opcode == OpCodes.Call) && Equals(list[i + 7].operand, mSetVisible))
+                    {
+                        list[i + 1].MoveLabelsTo(list[i + 5]);
+                        list[i + 1].MoveBlocksTo(list[i + 5]);
+                        list[i + 6].opcode = OpCodes.Ldc_I4_1; // Visible = true
+                        list.RemoveRange(i + 1, 4);
+                        fixedVisible++;
+                        break;
+                    }
+                }
+            }
+
+            if (replacedWatch != 1 || fixedVisible != 1)
+                ModLogger.Warn($"[LockstepClock] CInvisibleWhenNotWatchedTickTranspiler expected (watch=1, visible=1), got ({replacedWatch}, {fixedVisible}).");
+            else
+                ModLogger.Info("[LockstepClock] Transpiled CInvisibleWhenNotWatched.OnUpdate (watched Visible=true + ShowFullMap awareness).");
+
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// Ensures one-shot spawn/scene-add opacity initialization in CInvisibleWhenNotWatched also respects
+    /// ShowFullMap / !FogEnabled and never leaves pooled zombies at Opacity=0 / Visible=false when
+    /// HideEnemiesIfNotWatched is disabled on custom maps.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CInvisibleWhenNotWatchedInitPatches
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
+            return t != null ? AccessTools.Method(t, ObfuscatedSymbols.Method_CInvisibleWhenNotWatched_UpdateOpacity, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            DeterministicFogWatchHelpers.EnsureInit();
+            MethodInfo mWatchPt = DeterministicFogWatchHelpers.MethodIsWatchedPoint;
+            MethodInfo mRepWatch = AccessTools.Method(typeof(DeterministicFogWatchHelpers), nameof(DeterministicFogWatchHelpers.IsCellWatchedForVisibility));
+            if (mWatchPt == null || mRepWatch == null) return instructions;
+
+            var list = new List<CodeInstruction>(instructions);
+            for (int i = 0; i < list.Count; i++)
+            {
+                if ((list[i].opcode == OpCodes.Callvirt || list[i].opcode == OpCodes.Call) && Equals(list[i].operand, mWatchPt))
+                {
+                    list[i].opcode = OpCodes.Call;
+                    list[i].operand = mRepWatch;
+                }
+            }
+            return list;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXComponent __instance)
+        {
+            var so = __instance?.Entity?.SceneObject;
+            if (so != null && !so.Visible)
+                so.Visible = true;
+        }
+    }
+
+    [HarmonyPatch]
+    public static class CInvisibleWhenNotWatchedSceneAddedPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
+            return t != null ? AccessTools.DeclaredMethod(t, "OnSceneAdded", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXComponent __instance)
+        {
+            var so = __instance?.Entity?.SceneObject;
+            if (so == null) return;
+            so.Visible = true;
+            if (!GameBridge.IsHideEnemiesIfNotWatched() && so.Opacity < 0.01f)
+                so.Opacity = 1f;
+        }
     }
 
     [HarmonyPatch]
@@ -439,10 +605,152 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch]
     public static class ZombieOnUpdateFogPatch
     {
+        private static bool _endgameMetaInit;
+        private static Func<DXGame, int> _countZombies;
+        private static Func<DXEntity, bool> _isZombieAlive;
+        private static Action<DXEntity> _killStuckZombie;
+        private static Func<Point?> _getActiveCurrentCcCell;
+
         public static MethodBase TargetMethod()
         {
             Type tZombie = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_Zombie);
             return tZombie != null ? AccessTools.DeclaredMethod(tZombie, "OnUpdate", Type.EmptyTypes) : null;
+        }
+
+        private static void EnsureEndgameMeta()
+        {
+            if (_endgameMetaInit) return;
+            _endgameMetaInit = true;
+            try
+            {
+                var asm = GameBridge.GameAssembly;
+                if (asm == null) return;
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+
+                Type tZombie = asm.GetType(ObfuscatedSymbols.Type_Zombie);
+                Type tZxEnt = GameBridge.TypeZXEntity;
+                Type tLife = GameBridge.TypeCLife ?? asm.GetType(ObfuscatedSymbols.Type_CLife);
+                Type tDmgType = asm.GetType(ObfuscatedSymbols.Type_ZXDamageType);
+                Type tLs = GameBridge.LevelStateType ?? asm.GetType("ZX.ZXLevelState");
+                if (tZombie == null || tZxEnt == null || tLife == null || tDmgType == null || tLs == null)
+                    return;
+
+                MethodInfo mCountGen = typeof(DXGame).GetMethod("CountEntitiesOfType", Type.EmptyTypes)?.MakeGenericMethod(tZombie);
+                MethodInfo mGetLife = AccessTools.Method(tZxEnt, ObfuscatedSymbols.Method_ZXEntity_GetLife, Type.EmptyTypes);
+                MethodInfo mIsAlive = tLife.GetProperty("IsAlive", F)?.GetGetMethod(true);
+                MethodInfo mApplyDmg = AccessTools.Method(tLife, ObfuscatedSymbols.Method_CLife_ApplyDamage,
+                    new[] { typeof(int), typeof(bool), tDmgType });
+                MethodInfo mLsCurrent = AccessTools.Method(tLs, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
+                MethodInfo mGetCurCc = tLs.GetProperty("CurrentCommandCenter", F)?.GetGetMethod(true);
+                MethodInfo mGetCurCcCell = tLs.GetProperty("CurrentCommandCenterCell", F)?.GetGetMethod(true);
+
+                if (mCountGen == null || mGetLife == null || mIsAlive == null || mApplyDmg == null ||
+                    mLsCurrent == null || mGetCurCc == null || mGetCurCcCell == null)
+                    return;
+
+                {
+                    var dm = new DynamicMethod("TABCoop_Zombie_CountAll", typeof(int), new[] { typeof(DXGame) },
+                        typeof(ZombieOnUpdateFogPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Callvirt, mCountGen);
+                    il.Emit(OpCodes.Ret);
+                    _countZombies = (Func<DXGame, int>)dm.CreateDelegate(typeof(Func<DXGame, int>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_Zombie_IsAlive", typeof(bool), new[] { typeof(DXEntity) },
+                        typeof(ZombieOnUpdateFogPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    var lblPopFalse = il.DefineLabel();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Isinst, tZxEnt);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblPopFalse);
+                    il.Emit(OpCodes.Callvirt, mGetLife);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblPopFalse);
+                    il.Emit(OpCodes.Callvirt, mIsAlive);
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblPopFalse);
+                    il.Emit(OpCodes.Pop);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+                    _isZombieAlive = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_Zombie_KillStuck", typeof(void), new[] { typeof(DXEntity) },
+                        typeof(ZombieOnUpdateFogPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    var lblPopRet = il.DefineLabel();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Isinst, tZxEnt);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblPopRet);
+                    il.Emit(OpCodes.Callvirt, mGetLife);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblPopRet);
+                    il.Emit(OpCodes.Ldc_I4, 10000);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ldc_I4_1); // ZXDamageType.Shot == 1
+                    il.Emit(OpCodes.Callvirt, mApplyDmg);
+                    il.Emit(OpCodes.Pop);
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblPopRet);
+                    il.Emit(OpCodes.Pop);
+                    il.Emit(OpCodes.Ret);
+                    _killStuckZombie = (Action<DXEntity>)dm.CreateDelegate(typeof(Action<DXEntity>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_Zombie_GetActiveCcCell", typeof(Point?), Type.EmptyTypes,
+                        typeof(ZombieOnUpdateFogPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    var locLs = il.DeclareLocal(tLs);
+                    var locNull = il.DeclareLocal(typeof(Point?));
+                    var lblNone = il.DefineLabel();
+                    il.Emit(OpCodes.Call, mLsCurrent);
+                    il.Emit(OpCodes.Stloc, locLs);
+                    il.Emit(OpCodes.Ldloc, locLs);
+                    il.Emit(OpCodes.Brfalse_S, lblNone);
+                    il.Emit(OpCodes.Ldloc, locLs);
+                    il.Emit(OpCodes.Callvirt, mGetCurCc);
+                    il.Emit(OpCodes.Brfalse_S, lblNone);
+                    il.Emit(OpCodes.Ldloc, locLs);
+                    il.Emit(OpCodes.Callvirt, mGetCurCcCell);
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblNone);
+                    il.Emit(OpCodes.Ldloca_S, locNull);
+                    il.Emit(OpCodes.Initobj, typeof(Point?));
+                    il.Emit(OpCodes.Ldloc, locNull);
+                    il.Emit(OpCodes.Ret);
+                    _getActiveCurrentCcCell = (Func<Point?>)dm.CreateDelegate(typeof(Func<Point?>));
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[LockstepClock] ZombieOnUpdateFogPatch endgame meta init failed: {ex.Message}");
+            }
+        }
+
+        public static List<Point> FindEndgamePathToAnyAliveCC(int size, Point start, Point defaultCcCell, uint mask, bool nearPath, int? maxNodes)
+        {
+            var path = DXWorldGrid.FindPath(size, start, defaultCcCell, mask, nearPath, maxNodes);
+            if (path != null || !LockstepClock.IsDeterministicModeActive || !Sync.CoopSessionManager.IsMultiFactionActive)
+                return path;
+
+            var aliveCcs = GameBridge.GetAliveCommandCentersCached();
+            if (aliveCcs != null)
+            {
+                for (int i = 0; i < aliveCcs.Count; i++)
+                {
+                    var cc = aliveCcs[i];
+                    if (cc == null || cc.Disposed) continue;
+                    Point ccCell = cc.Cell;
+                    if (ccCell == defaultCcCell) continue;
+                    path = DXWorldGrid.FindPath(size, start, ccCell, mask, nearPath, maxNodes);
+                    if (path != null) return path;
+                }
+            }
+            return null;
         }
 
         [HarmonyTranspiler]
@@ -451,10 +759,14 @@ namespace TABCoopMod.Determinism
             DeterministicFogWatchHelpers.EnsureInit();
             MethodInfo mNear = DeterministicFogWatchHelpers.MethodIsNearExplored;
             MethodInfo repNear = AccessTools.Method(typeof(DeterministicFogWatchHelpers), nameof(DeterministicFogWatchHelpers.DeterministicIsNearExploredForZombie));
+            MethodInfo mFindPath = AccessTools.Method(typeof(DXWorldGrid), nameof(DXWorldGrid.FindPath),
+                new[] { typeof(int), typeof(Point), typeof(Point), typeof(uint), typeof(bool), typeof(int?) });
+            MethodInfo repFindPath = AccessTools.Method(typeof(ZombieOnUpdateFogPatch), nameof(FindEndgamePathToAnyAliveCC));
             if (mNear == null || repNear == null) return instructions;
 
             var list = new List<CodeInstruction>(instructions);
             int replaced = 0;
+            int replacedPath = 0;
             for (int i = 0; i < list.Count; i++)
             {
                 var ins = list[i];
@@ -464,9 +776,340 @@ namespace TABCoopMod.Determinism
                     ins.operand = repNear;
                     replaced++;
                 }
+                else if (mFindPath != null && repFindPath != null &&
+                         (ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Call) && Equals(ins.operand, mFindPath))
+                {
+                    ins.opcode = OpCodes.Call;
+                    ins.operand = repFindPath;
+                    replacedPath++;
+                }
             }
             if (replaced > 0)
-                ModLogger.Info($"[LockstepClock] Transpiled Zombie.OnUpdate fog activation check (replaced={replaced}).");
+                ModLogger.Info($"[LockstepClock] Transpiled Zombie.OnUpdate fog activation & endgame CC path check (fog={replaced}, path={replacedPath}).");
+            return list;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || __instance == null || __instance.Disposed)
+                return;
+
+            var game = DXGame.Current;
+            // Matches DXEntity.IsIAFrameModule(7200) -> (IAIterationInt + HashCode) % 3600 == 0.
+            // Short-circuits 99.97% of calls in 3 integer instructions with zero allocations.
+            if (game == null || ((game.IAIterationInt + __instance.HashCode) % 3600) != 0)
+                return;
+
+            if (!GameBridge.IsEntityEnabled(__instance))
+                return;
+
+            EnsureEndgameMeta();
+            if (_countZombies == null || _isZombieAlive == null || _killStuckZombie == null || _getActiveCurrentCcCell == null)
+                return;
+
+            bool skippedByViewport = DXWorldGrid.ExistCell(__instance.CellX, __instance.CellY)
+                && DXWorldGrid.VisibleCells != null
+                && DXWorldGrid.VisibleCells[__instance.CellX, __instance.CellY];
+            Point? curCcCell = _getActiveCurrentCcCell();
+            bool skippedByMissingDefaultCc = Sync.CoopSessionManager.IsMultiFactionActive && !curCcCell.HasValue;
+
+            if (!skippedByViewport && !skippedByMissingDefaultCc)
+                return;
+
+            if (!_isZombieAlive(__instance) || _countZombies(game) >= 100)
+                return;
+
+            Point startCell = __instance.Cell;
+            if (Sync.CoopSessionManager.IsMultiFactionActive)
+            {
+                var aliveCcs = GameBridge.GetAliveCommandCentersCached();
+                if (aliveCcs == null || aliveCcs.Count == 0)
+                    return;
+                for (int i = 0; i < aliveCcs.Count; i++)
+                {
+                    var cc = aliveCcs[i];
+                    if (cc == null || cc.Disposed) continue;
+                    if (DXWorldGrid.FindPath(1, startCell, cc.Cell, 1u) != null)
+                        return;
+                }
+                _killStuckZombie(__instance);
+            }
+            else if (curCcCell.HasValue)
+            {
+                if (DXWorldGrid.FindPath(1, startCell, curCcCell.Value, 1u) == null)
+                    _killStuckZombie(__instance);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Replaces CEntityWatcher's closure-allocating List&lt;DXEntity&gt;.Sort(Comparison&lt;DXEntity&gt;) calls
+    /// (Nearest+CanAvoidOverkill, Strongest, Weakest) with a zero-allocation [ThreadStatic] IComparer
+    /// that breaks integer Power/Life/DistanceFast ties deterministically by Entity.ID.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CEntityWatcherDeterministicSortPatch
+    {
+        private sealed class WatcherTargetComparer : IComparer<DXEntity>
+        {
+            public int Mode; // 0 = Nearest(CellDist), 1 = Strongest(Power desc, CellDist asc), 2 = Weakest(Life asc, CellDist asc), 3 = FallbackFunc
+            public Point OriginCell;
+            public bool Deterministic;
+            public Func<DXEntity, DXEntity, int> FallbackFunc;
+
+            public int Compare(DXEntity a, DXEntity b)
+            {
+                if (ReferenceEquals(a, b)) return 0;
+                if (a == null) return -1;
+                if (b == null) return 1;
+
+                int cmp;
+                switch (Mode)
+                {
+                    case 0:
+                        cmp = a.Cell.DistanceFast(OriginCell) - b.Cell.DistanceFast(OriginCell);
+                        break;
+                    case 1:
+                        cmp = (_getPower(b) - _getPower(a)) * 10000
+                            + a.Cell.DistanceFast(OriginCell) - b.Cell.DistanceFast(OriginCell);
+                        break;
+                    case 2:
+                        cmp = (_getLife(a) - _getLife(b)) * 10000
+                            + a.Cell.DistanceFast(OriginCell) - b.Cell.DistanceFast(OriginCell);
+                        break;
+                    default:
+                        cmp = FallbackFunc != null ? FallbackFunc(a, b) : 0;
+                        break;
+                }
+
+                if (cmp != 0 || !Deterministic)
+                    return cmp;
+
+                return a.ID.CompareTo(b.ID);
+            }
+        }
+
+        [ThreadStatic]
+        private static WatcherTargetComparer _tlsComparer;
+
+        private static bool _metaInit;
+        private static Func<DXEntity, int> _getTargetPriority;
+        private static Func<DXEntity, int> _getPower;
+        private static Func<DXEntity, int> _getLife;
+
+        public static MethodBase TargetMethod()
+        {
+            Type tWatcher = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CEntityWatcher);
+            return tWatcher != null
+                ? AccessTools.Method(tWatcher, ObfuscatedSymbols.Method_CEntityWatcher_UpdateWatch, new[] { typeof(bool) })
+                : null;
+        }
+
+        private static void EnsureMeta()
+        {
+            if (_metaInit) return;
+            _metaInit = true;
+            try
+            {
+                var asm = GameBridge.GameAssembly;
+                Type tZxEnt = GameBridge.TypeZXEntity;
+                if (asm == null || tZxEnt == null) return;
+
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                MethodInfo mPriority = tZxEnt.GetProperty("TargetPriority", F)?.GetGetMethod(true);
+                MethodInfo mGetParams = AccessTools.Method(tZxEnt, ObfuscatedSymbols.Method_ZXEntity_GetDefaultParams, Type.EmptyTypes);
+                MethodInfo mGetPower = mGetParams?.ReturnType?.GetProperty("Power", F)?.GetGetMethod(true);
+                MethodInfo mGetLifeComp = AccessTools.Method(tZxEnt, ObfuscatedSymbols.Method_ZXEntity_GetLife, Type.EmptyTypes);
+                MethodInfo mGetLifeVal = mGetLifeComp?.ReturnType?.GetProperty("Life", F)?.GetGetMethod(true);
+
+                if (mPriority == null || mGetParams == null || mGetPower == null || mGetLifeComp == null || mGetLifeVal == null)
+                    return;
+
+                {
+                    var dm = new DynamicMethod("TABCoop_Watcher_GetPrio", typeof(int), new[] { typeof(DXEntity) },
+                        typeof(CEntityWatcherDeterministicSortPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    var lblZero = il.DefineLabel();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Isinst, tZxEnt);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblZero);
+                    il.Emit(OpCodes.Callvirt, mPriority);
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblZero);
+                    il.Emit(OpCodes.Pop);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+                    _getTargetPriority = (Func<DXEntity, int>)dm.CreateDelegate(typeof(Func<DXEntity, int>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_Watcher_GetPower", typeof(int), new[] { typeof(DXEntity) },
+                        typeof(CEntityWatcherDeterministicSortPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    var lblZero = il.DefineLabel();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Isinst, tZxEnt);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblZero);
+                    il.Emit(OpCodes.Callvirt, mGetParams);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblZero);
+                    il.Emit(OpCodes.Callvirt, mGetPower);
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblZero);
+                    il.Emit(OpCodes.Pop);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+                    _getPower = (Func<DXEntity, int>)dm.CreateDelegate(typeof(Func<DXEntity, int>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_Watcher_GetLife", typeof(int), new[] { typeof(DXEntity) },
+                        typeof(CEntityWatcherDeterministicSortPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    var lblZero = il.DefineLabel();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Isinst, tZxEnt);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblZero);
+                    il.Emit(OpCodes.Callvirt, mGetLifeComp);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblZero);
+                    il.Emit(OpCodes.Callvirt, mGetLifeVal);
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblZero);
+                    il.Emit(OpCodes.Pop);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+                    _getLife = (Func<DXEntity, int>)dm.CreateDelegate(typeof(Func<DXEntity, int>));
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[LockstepClock] CEntityWatcherDeterministicSortPatch meta init failed: {ex.Message}");
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static WatcherTargetComparer GetComparer()
+        {
+            var c = _tlsComparer;
+            if (c == null)
+            {
+                c = new WatcherTargetComparer();
+                _tlsComparer = c;
+            }
+            return c;
+        }
+
+        public static void SortNearestOverkill(List<DXEntity> entities, DXComponent watcher)
+        {
+            if (entities == null || entities.Count <= 1) return;
+            DXEntity owner = watcher?.Entity;
+            if (owner == null) return;
+
+            var comp = GetComparer();
+            comp.Mode = 0;
+            comp.OriginCell = owner.Cell;
+            comp.Deterministic = LockstepClock.IsDeterministicModeActive;
+            comp.FallbackFunc = null;
+            entities.Sort(comp);
+        }
+
+        public static void SortPriorityTargets(List<DXEntity> entities, Func<DXEntity, DXEntity, int> fallbackFunc, DXComponent watcher)
+        {
+            if (entities == null || entities.Count <= 1) return;
+            EnsureMeta();
+
+            bool det = LockstepClock.IsDeterministicModeActive;
+            DXEntity owner = watcher?.Entity;
+            var comp = GetComparer();
+            comp.Deterministic = det;
+
+            if (det && owner != null && _getTargetPriority != null && _getPower != null && _getLife != null)
+            {
+                int prio = _getTargetPriority(owner);
+                if (prio == 1 || prio == 2)
+                {
+                    comp.Mode = prio;
+                    comp.OriginCell = owner.Cell;
+                    comp.FallbackFunc = null;
+                    entities.Sort(comp);
+                    return;
+                }
+            }
+
+            if (fallbackFunc == null) return;
+            comp.Mode = 3;
+            comp.FallbackFunc = fallbackFunc;
+            entities.Sort(comp);
+            comp.FallbackFunc = null;
+        }
+
+        private static bool IsLdloc(OpCode op)
+        {
+            return op == OpCodes.Ldloc || op == OpCodes.Ldloc_S ||
+                   op == OpCodes.Ldloc_0 || op == OpCodes.Ldloc_1 ||
+                   op == OpCodes.Ldloc_2 || op == OpCodes.Ldloc_3;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            MethodInfo mSortComparison = typeof(List<DXEntity>).GetMethod("Sort", new[] { typeof(Comparison<DXEntity>) });
+            MethodInfo mSortNearest = AccessTools.Method(typeof(CEntityWatcherDeterministicSortPatch), nameof(SortNearestOverkill));
+            MethodInfo mSortPriority = AccessTools.Method(typeof(CEntityWatcherDeterministicSortPatch), nameof(SortPriorityTargets));
+            if (mSortComparison == null || mSortNearest == null || mSortPriority == null)
+                return instructions;
+
+            var list = new List<CodeInstruction>(instructions);
+            int replaced = 0;
+            for (int i = 3; i < list.Count; i++)
+            {
+                if ((list[i].opcode != OpCodes.Callvirt && list[i].opcode != OpCodes.Call) || !Equals(list[i].operand, mSortComparison))
+                    continue;
+                if (list[i - 1].opcode != OpCodes.Newobj || list[i - 2].opcode != OpCodes.Ldftn || !IsLdloc(list[i - 3].opcode))
+                    continue;
+
+                var ldftnTarget = list[i - 2].operand as MethodInfo;
+                if (ldftnTarget == null)
+                    continue;
+
+                if (ldftnTarget.DeclaringType == typeof(Func<DXEntity, DXEntity, int>))
+                {
+                    // Stack at [i-3]: List<DXEntity>, followed by [i-3] pushing Func<DXEntity, DXEntity, int>.
+                    // Replace [i-2..i] (ldftn Invoke, newobj Comparison, callvirt Sort) with (ldarg.0, call SortPriorityTargets).
+                    var ldThis = new CodeInstruction(OpCodes.Ldarg_0);
+                    list[i - 2].MoveLabelsTo(ldThis);
+                    list[i - 2].MoveBlocksTo(ldThis);
+                    var callSort = new CodeInstruction(OpCodes.Call, mSortPriority);
+                    list[i - 2] = ldThis;
+                    list[i - 1] = callSort;
+                    list.RemoveAt(i);
+                    i--;
+                    replaced++;
+                }
+                else
+                {
+                    // Stack before [i-3]: List<DXEntity>. [i-3] pushes displayClass.
+                    // Replace [i-3..i] (ldloc displayClass, ldftn lambda, newobj Comparison, callvirt Sort) with (ldarg.0, call SortNearestOverkill).
+                    var ldThis = new CodeInstruction(OpCodes.Ldarg_0);
+                    list[i - 3].MoveLabelsTo(ldThis);
+                    list[i - 3].MoveBlocksTo(ldThis);
+                    var callSort = new CodeInstruction(OpCodes.Call, mSortNearest);
+                    list[i - 3] = ldThis;
+                    list[i - 2] = callSort;
+                    list.RemoveRange(i - 1, 2);
+                    i -= 2;
+                    replaced++;
+                }
+            }
+
+            if (replaced != 2)
+                ModLogger.Warn($"[LockstepClock] CEntityWatcherDeterministicSortPatch expected 2 Sort replacements, got {replaced}.");
+            else
+                ModLogger.Info("[LockstepClock] Transpiled CEntityWatcher target Sort calls for deterministic ID tie-breaking (replaced=2).");
+
             return list;
         }
     }

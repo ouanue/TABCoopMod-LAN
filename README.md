@@ -1,8 +1,32 @@
-# TABCoopMod — 《亿万僵尸》(They Are Billions) 2~3 人合作联机 Mod（LAN 分支）
+# TABCoopMod — 《亿万僵尸》(They Are Billions) 2~3 人 LAN / Steam 合作联机 Mod（LAN 分支）
 
-> **本仓库是 [`Negative12/TABCoopMod`](https://github.com/Negative12/TABCoopMod) 的 LAN 分支**，已把上游 `v0.1.5 → v0.2.11` 的全部更新（独立基地多阵营模式、文档 14~20 的全部优化）移植进来，并在其上继续保留**原生局域网直连**（`CoopTransportMode.Lan`），详见 [`docs/21_LAN_MULTIPLAYER.md`](docs/21_LAN_MULTIPLAYER.md)。Steam P2P 与本地回环两条既有链路行为不变。发行版版本号 `v0.2.11-LAN`。
+> **本仓库是 [`Negative12/TABCoopMod`](https://github.com/Negative12/TABCoopMod) 的 LAN 分支**，已把上游 `v0.1.5 → v0.2.16` 的全部更新（独立基地多阵营模式、文档 14~21 的全部优化、`v0.2.12` 性能 HUD、`v0.2.13` 大厅换位与断线重连、`v0.2.14` 快照重载卡死修复、`v0.2.15` 基地传送失步与确定性加固、`v0.2.16` 多阵营经济与产权修复）移植进来，并在其上继续保留**原生局域网直连**（`CoopTransportMode.Lan`、IPv6 双栈、网卡分档排序、防火墙自动放行），详见 [`docs/21_LAN_MULTIPLAYER.md`](docs/21_LAN_MULTIPLAYER.md)。Steam P2P 与本地回环两条既有链路行为不变。发行版版本号 `v0.2.16-LAN`。
 
-`TABCoopMod` 是为《亿万僵尸》（They Are Billions，Steam x64 v1.0.14.29）打造的无服务器合作联机 Mod。无需专用服务器，也**不会修改游戏本体 exe/dll 文件**，支持 **2~3 名玩家**共同游玩生存模式、战役与自定义地图，并提供**执政官共控**与**独立基地（多阵营）**两种合作玩法。
+`TABCoopMod` 是为《亿万僵尸》（They Are Billions，Steam x64 v1.0.14.29）打造的无服务器合作联机 Mod。无需专用服务器，也**不会修改游戏本体 exe/dll 文件**，支持 **2~3 名玩家**通过局域网 TCP 或 Steam P2P 共同游玩生存模式、战役与自定义地图，并提供**执政官共控**与**独立基地（多阵营）**两种合作玩法。
+
+## 联机特性
+
+- **局域网 TCP 联机**：不依赖 Steam 大厅；房主监听端口（默认 `27099`），客机直接输入 `IP:端口` 或 `域名:端口`，支持 SakuraFRP / frp 等 TCP 内网穿透。
+- **IPv6 双栈与异地直连**：本分支额外支持全局 IPv6 监听与 `[IPv6]:端口` 连接，双层 CGNAT 下仍可异地直连；无公网 IPv6 时自动改用 Radmin / Tailscale 等虚拟局域网。
+- **房主房间码常显**：房主视图内直接显示可复制的房间码（`host:port`），客机一键粘贴加入；地址按物理网卡 / 虚拟网卡 / APIPA 分档排序，异地联机不再误给家内网地址。
+- **连通性探测与防火墙放行**：加入前先做 TCP 探测并给出超时诊断；可选自动放行 Windows 防火墙入站规则。
+- **执政官模式中途加入**：房主已在关卡内时，新客机仍可连接；加入时会全员短暂暂停并重新同步快照。独立基地模式暂不支持中途加入；房间满 3 人时会提示“房间已满”。
+- **多地址自动优选**：域名解析到多个 IP 时并行尝试，自动选择握手最快的地址；链路信息会显示实际连接 IP。
+- **记住上次地址**：成功加入/开房后保存上次 `IP/域名:端口` 与端口，下次可点【加入上次】直接重连。
+- **手动同步**：局内顶部提供【手动同步 (F9)】按钮；房主触发重新导出快照，客机触发请求房主同步。
+- **主机卡顿提示**：主机 tick 超过 500ms 未推进时，在底部状态栏显示正在等待哪个客机（落后 tick / 无上报）。
+- **菜单同步暂停**：联机中按 ESC 或点击菜单按钮会先同步暂停，再打开游戏菜单，避免客机单方面冻结。
+- **性能 HUD**：局内左上角显示 MSPT / TPS / 主机延迟，并提示算力 / 网络 / 队友慢瓶颈。
+- **逐客机链路**：大厅显示每位客机到房主的链路类型与推算实际延迟。
+- **本地快速路径**：本地回环 / 私网 LAN 且未开启网络波动模拟时，输入延迟固定为 1 tick；公网 frp / 公网 LAN 仍按真实 RTT 自适应。
+- **亚格位置微修正通道**（本分支独有）：把 `[0.001, 0.5)` 格的亚像素漂移在积累成快照重建之前直接吸附回 Host 采样值，显著减少联机中的周期性卡顿重建。
+- 当前版本已同步至上游 `v0.2.16`，包含性能 HUD、3P 大厅逐客机链路延迟、多阵营增强器/归属修复、基地传送失步修复、僵尸中点消除器、`DirectFastPath` SACK 修复等。
+- `scripts/package_release.ps1` 可构建并输出 zip。
+
+> **注意**
+>
+> - LAN/frp 跨公网稳定性取决于节点与运营商路由；遇到问题请以实际游玩反馈为准。
+> - 所有联机玩家必须使用同一份编译产物；使用前请备份存档。
 
 ---
 
@@ -34,7 +58,7 @@
 
 ## 联机大厅与游戏内特性
 
-- **主菜单直接开房**：主菜单新增【多人合作模式】入口（快捷键 `K`），支持 Steam 好友邀请直接入房，也支持 `127.0.0.1:27099` 本地双开测试。
+- **主菜单直接开房**：主菜单新增【多人合作模式】入口（快捷键 `K`），支持 Steam 好友邀请直接入房，也支持**局域网 TCP 房间**（房主监听端口，客机输入 `IP/域名:端口`）与 `127.0.0.1:27099` 本地双开测试。
 - **自动直连加速 + Steam 保底**：进入大厅后自动尝试局域网/虚拟组网/IPv6/UPnP/STUN UDP 直连以降低操作延迟，大厅顶部实时显示当前链路与延迟；网络受限时自动无缝回落到 Steam P2P 通道。
 - **版本校验与准备门控**：联机双方 Mod 版本不一致时自动弹出告警提示；所有客机点击准备后房主即可使用原版【新建生存游戏 / 读取存档 / 自定义地图】界面开局，也支持全队重返大厅。
 - **战局协同体验**：
@@ -193,7 +217,7 @@ Get-NetIPAddress -AddressFamily IPv6 |
 
 ### 方式 A：一键安装器（推荐）
 
-1. 下载 [`TABCoopMod_LAN_AutoInstall.bat`](https://github.com/ouanue/TABCoopMod-LAN/releases/download/v0.2.11-LAN/TABCoopMod_LAN_AutoInstall.bat)。
+1. 下载 [`TABCoopMod_LAN_AutoInstall.bat`](https://github.com/ouanue/TABCoopMod-LAN/releases/download/v0.2.16-LAN/TABCoopMod_LAN_AutoInstall.bat)。
 2. 双击运行。若 Windows 弹出「已保护你的电脑」，点**更多信息 → 仍要运行**；弹出 UAC 时点**是**。
 3. 脚本会**自动定位游戏目录**、下载最新发行包、备份原配置、解压覆盖、并放行 TCP 27099 防火墙，跑完停在窗口上显示本机地址。
 
@@ -207,29 +231,29 @@ Get-NetIPAddress -AddressFamily IPv6 |
 ### 方式 B：手动解压
 
 1. 完全关闭游戏。
-2. Steam 右键《They Are Billions》→ **管理** → **浏览本地文件**，打开游戏根目录。
-3. **备份**原有的 `TheyAreBillions.exe.config`（如重命名为 `.bak`）。
-4. 下载 [`TABCoopMod-v0.2.11-LAN.zip`](https://github.com/ouanue/TABCoopMod-LAN/releases/download/v0.2.11-LAN/TABCoopMod-v0.2.11-LAN.zip)，把其中文件**全部解压到游戏根目录**，提示覆盖 `TheyAreBillions.exe.config` 时选是。
-5. 以管理员 PowerShell 放行防火墙（**关键**，否则队友连不上）：
+2. 在 Steam 中右键《They Are Billions》→ **管理** → **浏览本地文件**，打开游戏根目录。
+3. **（可选）在游戏目录外备份**原有的 `TheyAreBillions.exe.config`（**注意：切勿在游戏根目录下保留 `.bak` / `.ori` 等后缀文件**，否则会触发游戏原版根目录文件名校验；旧版遗留的 `.config.bak` 会在新版启动时自动迁移至 `TABCoopMod_Logs\ConfigBackup\`）。
+4. 下载 [`TABCoopMod-v0.2.16-LAN.zip`](https://github.com/ouanue/TABCoopMod-LAN/releases/download/v0.2.16-LAN/TABCoopMod-v0.2.16-LAN.zip)，把其中文件**全部解压到游戏根目录**，提示覆盖 `TheyAreBillions.exe.config` 时选是。
+5. 以管理员 PowerShell 放行防火墙（**走局域网/异地直连时关键**，否则队友连不上；纯 Steam P2P 可跳过）：
 
    ```powershell
    New-NetFirewallRule -DisplayName "They Are Billions LAN" `
      -Direction Inbound -Protocol TCP -LocalPort 27099 -Action Allow
    ```
 
-6. 通过 Steam 正常启动游戏，主菜单出现【多人合作模式】即成功。
+6. 通过 Steam 正常启动游戏，主菜单出现【多人合作模式】按钮即安装成功。
 
 ### 快速开黑流程
 
 1. 主菜单点击【多人合作模式】（或按 `K`）。
-2. **房主**：点击【创建房间】，在顶部选择模式（**执政官** / **独立基地**）、出生方式（分离/聚集）与战败规则（流亡交接/一损俱损），通过 Steam 邀请好友；**或者**走局域网路线，点【创建局域网房间】并把房间码发给队友。
-3. **客机**：接受 Steam 邀请或在房间列表加入后，点击【准备就绪】；局域网路线则点【加入局域网房间…】粘贴房间码。
+2. **房主**：点击【创建 Steam 房间】或【创建局域网房间】，在顶部选择模式（**执政官** / **独立基地**）、出生方式（分离/聚集）与战败规则（流亡交接/一损俱损）；局域网房间需填写监听端口（默认 `27099`），开房后直接点【复制房间码】发给队友。
+3. **客机**：接受 Steam 邀请，或点击【加入局域网房间…】粘贴房间码 / 输入 `IP:端口` / `域名:端口`（支持 SakuraFRP / frp，IPv6 写作 `[地址]:端口`）后，点击【准备就绪】。
 4. 全员准备后，房主点击【选择地图 / 开始游戏】，使用原版界面新开生存局、战役或读档即可同步进入战局。
 5. 若使用**独立基地模式**，局内可随时按 **`F7`** 打开奇观众筹与资源贸易面板。
 
 ### 卸载
 
-关闭游戏后删除根目录下的 `TABCoopMod.dll`、`TABCoopMod.pdb`、`0Harmony.dll`、`steam_appid.txt`、`TABCoopMod.log`、`TABCoopMod_Logs\`、`TABCoopMod_使用说明.txt`，并还原备份的 `TheyAreBillions.exe.config.bak`（或用 Steam「验证游戏文件完整性」恢复）。
+关闭游戏后删除根目录下的 `TABCoopMod.dll`、`TABCoopMod.pdb`、`0Harmony.dll`、`steam_appid.txt`、`TABCoopMod.log`、`TABCoopMod_Logs\`、`TABCoopMod_使用说明.txt`，再用游戏目录外的原版备份（或 `TABCoopMod_Logs\ConfigBackup\TheyAreBillions.exe.config.vanilla`）覆盖还原 `TheyAreBillions.exe.config`；也可直接用 Steam「验证游戏文件完整性」恢复。
 
 ---
 
@@ -239,15 +263,16 @@ Get-NetIPAddress -AddressFamily IPv6 |
 | :--- | :--- |
 | 客机提示「连接超时」 | ① 房主没点【创建局域网房间】；② 防火墙未放行 TCP 27099；③ 填的地址不可达（异地填了房主家内网地址）。先用【测试房主连通性】定位 |
 | 连接被拒绝 | 房主在线但 27099 没监听，多半是房主还没开房 |
-| 双方版本不一致弹窗 | 两端 Mod 版本不同，需同步更新到同一版（本版握手串为 `0.2.11-LAN`，与上游任何版本都不互通） |
+| 双方版本不一致弹窗 | 两端 Mod 版本不同，需同步更新到同一版（本版握手串为 `0.2.16-LAN`，与上游任何版本都不互通） |
 | `ping` 不通但游戏能连 | Windows 默认拦截 ICMP，属正常，以 TCP 探测为准 |
 | 大厅只显示 `fe80::` / `fd::` | 本机无公网 IPv6，异地联机请改用虚拟局域网 |
 | 房间码显示的是内网地址、异地连不上 | 异地联机需先加入同一虚拟局域网（Radmin 等），房间码会变为 `26.x.x.x` |
-| 联机每隔一两分钟就「卡一下 / 断线重连」 | 这是锁步失步后的**自动快照重建**（日志 `Auto-resync / MissingOnClient`），不是掉线。根因在引擎 `DXVision.dll` 的 `DXHelper_Task.For`：它按核数把循环体切块多线程执行，共享累加器与 broadphase 访问顺序随调度变化，两台机器浮点舍入不同，逐 tick 累积成位置漂移。本分支用 Harmony 在确定性沙箱内把三个 `For` 重载改成串行循环，并叠加 `v6.4` 亚格位置微修正通道。详见 [`docs/21_LAN_MULTIPLAYER.md`](docs/21_LAN_MULTIPLAYER.md) |
+| 快照进度卡在 99% | 上游 `v0.2.16` 已修复 `DirectFastPath` SACK 偏移误删导致的卡死；若仍出现，按【手动同步 (F9)】让客机重新请求快照 |
+| 联机每隔一两分钟就「卡一下 / 断线重连」 | 这是锁步失步后的**自动快照重建**（日志 `Auto-resync / MissingOnClient`），不是掉线。根因在引擎 `DXVision.dll` 的 `DXHelper_Task.For`：它按核数把循环体切块多线程执行，共享累加器与 broadphase 访问顺序随调度变化，两台机器浮点舍入不同，逐 tick 累积成位置漂移。本分支用 Harmony 在确定性沙箱内把三个 `For` 重载改成串行循环（含物理 Loop 1），并叠加 `v6.4` 亚格位置微修正通道；上游侧另已并入 `v0.2.15` 的确定性加固与僵尸中点消除器。详见 [`docs/21_LAN_MULTIPLAYER.md`](docs/21_LAN_MULTIPLAYER.md) |
 | 联机时只有十几帧 | 锁步帧率由「每帧跑几个逻辑 tick」决定，与显卡/网络无关。为了消除失步把引擎并行循环序列化了，代价是 17k 实体后期存档约 12~17fps。想要更高帧率可设环境变量 `TABCOOP_SERIALIZE_LOGIC=0`，只关掉**逻辑 tick** 的串行化；物理串行不能关，关掉必然漂移 |
 | 联机仍每几分钟重建一次快照 | 异步 tick 重叠默认关闭（只有 `TABCOOP_ENABLE_ASYNC_TICK=1` 才开）。重叠会让逻辑 tick 在 `_TaskLogic` 续体线程上跑引擎 `UpdateGameLogic`，与主线程渲染 pass 交错，实体位置采样时刻由每台机器的线程调度决定 —— 实时联机表现为每段 60~200 tick 内出现亚像素漂移。日志里 `MATCH … phys=A/B` 两数相同、且没有 `PHYS-UPDATES-MISMATCH`，说明两端物理步进一致，问题不在物理步数 |
 | 独立基地模式怎么开协作面板 | 局内按 **`F7`**，可切「奇观众筹」与「资源贸易」两个标签页 |
-| DLL 文件属性里的版本号是 `0.1.5.0` | 这是**程序集版本**，被 `TheyAreBillions.exe.config` 的 `appDomainManagerAssembly` 钉死为 `0.1.5.0`，不能改；对外发行与握手的版本号是 `v0.2.11-LAN` |
+| DLL 文件属性里的版本号是 `0.1.5.0` | 这是**程序集版本**，被 `TheyAreBillions.exe.config` 的 `appDomainManagerAssembly` 钉死为 `0.1.5.0`，不能改；对外发行与握手的版本号是 `v0.2.16-LAN` |
 
 ---
 
@@ -315,5 +340,6 @@ TABCoopMod/
 | [`docs/19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md`](docs/19_DETERMINISTIC_RNG_AND_FORK_JOIN_MULTICORE_PLAN.md) | 全局无状态 RNG、专职模拟副核与 fork-join 多核方案 |
 | [`docs/20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md`](docs/20_EXTREME_SWARM_SIMPLIFICATION_AND_TASK_SPLITTING_PLAN.md) | 极限尸潮简化与任务拆分（Stage 4A~4D） |
 | [`docs/21_LAN_MULTIPLAYER.md`](docs/21_LAN_MULTIPLAYER.md) | **本分支新增**：局域网原生联机改造动机、传输复用、双栈 IPv6、房间码与已知限制 |
+| [`docs/21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md`](docs/21_BASE_TELEPORT_FIX_AND_DETERMINISM_AUDIT_20261129.md) | 上游 `v0.2.15`：基地传送失步根因审计与确定性加固清单（L1-L5/H3/M1/M3/M4） |
 | [`docs/archive/`](docs/archive/SESSION_CHANGELOG_S1_TO_S6.md) | 早期深度根因复盘与会话 1~6 历史演进日志 |
 

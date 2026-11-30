@@ -59,12 +59,15 @@ namespace TABCoopMod.Determinism
         // Loop 2 (InPhysicsReadback: OnNewPositionComputed -> DXWorldGrid.SetNewCellFor) was already
         // serialized. Loop 1 (InPhysicsStep: StartUpdatePhysics) used to keep native multi-threading,
         // on the assumption that it "only writes per-entity Body forces/fields". That assumption is
-        // wrong: DXHelper_Task.For splits the body range by minIterationsForConcurrency/maxCores, so
-        // the partition — and therefore the order in which shared accumulators, broadphase inserts
-        // and arbiter candidates are touched — depends on core count and on scheduler timing. Two
-        // peers (or even two runs on the same machine) then integrate slightly different rounding
-        // and drift apart. A/A testing on one binary, one save, one seed, with no input at all,
-        // drifted in roughly half of runs until Loop 1 was serialized too.
+        // wrong: Loop 1 mutates Body.PhysicMass/Velocity/Force/Position via Chipmunk2D cpBodyActivate,
+        // which updates the shared cpSpace active/sleeping lists and arbiter islands, and
+        // DXHelper_Task.For splits the body range by minIterationsForConcurrency/maxCores, so the
+        // partition — and therefore the order in which shared accumulators, broadphase inserts and
+        // arbiter candidates are touched, and the wakeup order — depends on core count and on
+        // scheduler timing. Two peers (or even two runs on the same machine) then integrate slightly
+        // different rounding, produce wandering-zombie drift, and drift apart. A/A testing on one
+        // binary, one save, one seed, with no input at all, drifted in roughly half of runs until
+        // Loop 1 was serialized too.
         //
         // Cost: physics step time goes up (measured physFor1 ~9ms/t on a 17k-entity late save), which
         // is acceptable — correctness first. Only the physics thread is affected, so concurrent
@@ -131,24 +134,10 @@ namespace TABCoopMod.Determinism
                     return false;
                 }
 
-                // Physics Loop 1 (StartUpdatePhysics): replace ~164 small ThreadPool closures (step=200)
-                // with coarse static chunks matching ParallelWorkers (1 = sequential, >1 = fixed W slices).
-                int total = __1 - __0;
-                int workers = Testing.TestHarnessConfig.ParallelWorkers;
-                if (workers > 1 && total >= 512 && !LockstepClock.InPhysicsReadback)
-                {
-                    if (workers > 8) workers = 8;
-                    System.Threading.Tasks.Parallel.For(0, workers, w =>
-                    {
-                        int a = __0 + (int)(((long)total * w) / workers);
-                        int b = __0 + (int)(((long)total * (w + 1)) / workers);
-                        if (a < b) __2(a, b);
-                    });
-                }
-                else
-                {
-                    __2(__0, __1);
-                }
+                // Physics Loop 1 (StartUpdatePhysics) invokes cpBodyActivate on Chipmunk2D cpSpace via
+                // Body_SetMass/Velocity/Force/Position; execute sequentially on the physics thread to keep
+                // island wakeups and body ordering strictly deterministic across Host and Client.
+                __2(__0, __1);
 
                 if (samplePerf)
                 {

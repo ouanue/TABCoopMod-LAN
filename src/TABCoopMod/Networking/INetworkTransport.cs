@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Threading;
 using DXVision;
 using Steamworks;
 using TABCoopMod.Commands;
@@ -28,6 +30,8 @@ namespace TABCoopMod.Networking
         LobbyRosterSync = 0x08,
         ClientReadyState = 0x09,
         LobbyHostNotice = 0x0A,
+        LobbySeatSwapRequest = 0x0E,
+        PeerDisconnectNotice = 0x0F,
         DirectEndpointExchange = 0x0B,
         DirectCutoverSync = 0x0C,
         DirectFallbackBatch = 0x0D,
@@ -35,6 +39,10 @@ namespace TABCoopMod.Networking
         SnapshotChunk = 0x11,
         SnapshotLoadedAck = 0x12,
         SessionStart = 0x13,
+        JoinRejected = 0x14,
+        SnapshotChunkRequest = 0x15,
+        BandwidthProbeChunk = 0x16,
+        BandwidthProbeAck = 0x17,
         ClientInputReport = 0x20,
         TurnInputBroadcast = 0x21,
         HostPauseKeepalive = 0x22,
@@ -46,10 +54,22 @@ namespace TABCoopMod.Networking
         PosDriftStatsReport = 0x33,
         StateChecksumDetailRequest = 0x34,
         StateChecksumDetailResponse = 0x35,
+        ManualResyncRequest = 0x36,
+        ZombieMidpointSync = 0x37,
         AllyCursorAndCamera = 0x40,
         TacticalPing = 0x41,
         RttPing = 0x42,
         RttPong = 0x43
+    }
+
+    public struct PeerConnectionDiag
+    {
+        public byte PlayerId;
+        public bool IsDirectUdp;
+        public string PathSummary;
+        public double DirectRttMs;
+        public string BulkPathSummary;
+        public uint BulkKbps;
     }
 
     public interface ITransportDiagnostics
@@ -58,14 +78,22 @@ namespace TABCoopMod.Networking
         string ActivePathSummary { get; }
         double ActiveDirectRttMs { get; }
         string GetDebugStatsLine();
+        bool TryGetPeerDiagnostics(byte peerPlayerId, out PeerConnectionDiag diag);
+        bool TryGetPeerOutboundBulkPendingBytes(byte peerPlayerId, out long pendingBytes);
     }
 
     public sealed class PeerInfo
     {
         public byte PlayerId { get; set; }
+        /// <summary>1-based in-game faction/seat slot (1=Blue, 2=Green, 3=Orange). Defaults to PlayerId when 0.</summary>
+        public byte FactionSlot { get; set; }
+        public byte EffectiveFactionSlot => (byte)(FactionSlot >= 1 && FactionSlot <= 3 ? FactionSlot : PlayerId);
         public string PlayerName { get; set; } = string.Empty;
         public ulong SteamId64 { get; set; }
         public bool IsReady { get; set; }
+        // True when a LAN client joined via loopback/private address. Host uses this to
+        // skip WAN-sized adaptive input delay for genuinely local sessions.
+        public bool IsLocalOrPrivateLan { get; set; }
     }
 
     public sealed class LocalProbeResult
@@ -95,6 +123,7 @@ namespace TABCoopMod.Networking
         void Broadcast(SendChannel channel, PacketType type, Action<BinaryWriter> writePayload);
         void PollEvents();
         void SyncPeers(IEnumerable<PeerInfo> peers);
+        void DisconnectPeer(byte playerId);
     }
 
     /// <summary>
@@ -105,20 +134,263 @@ namespace TABCoopMod.Networking
     {
         public const int DefaultPort = 27099;
 
-        /// <summary>How long a client waits for the TCP handshake before reporting a clear error.</summary>
-        public const int ConnectTimeoutMs = 5000;
+        /// <summary>
+        /// How long a client waits for the TCP connect handshake before reporting a clear error.
+        /// Upstream's LAN-tuned budget (an IPv6 / CGNAT path needs more than the old 5 s);
+        /// overridable per session with <c>TABCOOP_LAN_CONNECT_TIMEOUT_MS</c> (milliseconds).
+        /// </summary>
+        public const int ConnectTimeoutMs = 8000;
 
-        private readonly IPAddress _bindAddress;
-        private readonly int _port;
+        private sealed class TcpPeerSendWorker : IDisposable
+        {
+            private const int BulkWriteSliceBytes = 16 * 1024;
+            private const int MaxUnreliableBacklogWhenBulkActive = 8;
+
+            public readonly byte PeerId;
+            public readonly TcpClient Client;
+            public readonly NetworkStream Stream;
+
+            private readonly object _sync = new object();
+            private readonly Queue<byte[]> _cmdQueue = new Queue<byte[]>(16);
+            private readonly Queue<byte[]> _unrelQueue = new Queue<byte[]>(16);
+            private readonly Queue<byte[]> _bulkQueue = new Queue<byte[]>(64);
+            private readonly Thread _thread;
+            private readonly int _testBulkLimitBps;
+            private long _pendingBulkBytes;
+            private volatile bool _disposed;
+            private volatile bool _faulted;
+
+            public long PendingBulkBytes => Math.Max(0L, Interlocked.Read(ref _pendingBulkBytes));
+            public bool IsFaulted => _faulted;
+
+            public TcpPeerSendWorker(byte peerId, TcpClient client, NetworkStream stream, bool isLanMode)
+            {
+                PeerId = peerId;
+                Client = client;
+                Stream = stream;
+                if (int.TryParse(Environment.GetEnvironmentVariable("TABCOOP_TEST_TCP_BULK_KBPS"), out int limitKbps) && limitKbps > 0)
+                    _testBulkLimitBps = limitKbps * 1024;
+                try
+                {
+                    Client.NoDelay = true;
+                    // Cap OS send buffer on LAN/tunnel sockets so multi-megabyte snapshot streams do not
+                    // hide inside kernel buffers and starve ReliableCommand interleaving or progress UI.
+                    Client.SendBufferSize = (isLanMode || _testBulkLimitBps > 0) ? 65536 : 262144;
+                }
+                catch { }
+
+                _thread = new Thread(SendLoop)
+                {
+                    IsBackground = true,
+                    Name = $"TABCoop.TcpSend.P{peerId}"
+                };
+                _thread.Start();
+            }
+
+            public void Enqueue(SendChannel channel, byte[] frame)
+            {
+                if (_disposed || _faulted || frame == null || frame.Length == 0) return;
+
+                lock (_sync)
+                {
+                    if (_disposed || _faulted) return;
+                    switch (channel)
+                    {
+                        case SendChannel.ReliableCommand:
+                            _cmdQueue.Enqueue(frame);
+                            break;
+                        case SendChannel.UnreliableSequenced:
+                            if (_bulkQueue.Count > 0 && _unrelQueue.Count >= MaxUnreliableBacklogWhenBulkActive)
+                                _unrelQueue.Dequeue();
+                            _unrelQueue.Enqueue(frame);
+                            break;
+                        default:
+                            _bulkQueue.Enqueue(frame);
+                            Interlocked.Add(ref _pendingBulkBytes, frame.Length);
+                            break;
+                    }
+                    Monitor.Pulse(_sync);
+                }
+            }
+
+            public void FlushCommandsBrief(int maxWaitMs = 50)
+            {
+                if (_disposed || _faulted) return;
+                long deadline = Environment.TickCount + maxWaitMs;
+                lock (_sync)
+                {
+                    while (!_disposed && !_faulted && _cmdQueue.Count > 0)
+                    {
+                        int remain = (int)(deadline - Environment.TickCount);
+                        if (remain <= 0) break;
+                        Monitor.Wait(_sync, Math.Min(remain, 15));
+                    }
+                }
+            }
+
+            private void SendLoop()
+            {
+                try
+                {
+                    while (!_disposed && !_faulted)
+                    {
+                        byte[] frame;
+                        bool isBulk = false;
+                        bool queuesEmptyAfter;
+
+                        lock (_sync)
+                        {
+                            while (!_disposed && !_faulted
+                                && _cmdQueue.Count == 0 && _unrelQueue.Count == 0 && _bulkQueue.Count == 0)
+                            {
+                                Monitor.Wait(_sync, 500);
+                            }
+                            if (_disposed || _faulted) break;
+
+                            if (_cmdQueue.Count > 0)
+                            {
+                                frame = _cmdQueue.Dequeue();
+                                if (_cmdQueue.Count == 0)
+                                    Monitor.PulseAll(_sync);
+                            }
+                            else if (_unrelQueue.Count > 0)
+                            {
+                                frame = _unrelQueue.Dequeue();
+                            }
+                            else
+                            {
+                                frame = _bulkQueue.Dequeue();
+                                isBulk = true;
+                            }
+
+                            queuesEmptyAfter = _cmdQueue.Count == 0 && _unrelQueue.Count == 0 && _bulkQueue.Count == 0;
+                        }
+
+                        if (isBulk)
+                        {
+                            int sliceCap = _testBulkLimitBps > 0 ? Math.Min(BulkWriteSliceBytes, 2048) : BulkWriteSliceBytes;
+                            int offset = 0;
+                            try
+                            {
+                                while (offset < frame.Length && !_disposed)
+                                {
+                                    long t0 = _testBulkLimitBps > 0 ? Stopwatch.GetTimestamp() : 0;
+                                    int slice = Math.Min(sliceCap, frame.Length - offset);
+                                    Stream.Write(frame, offset, slice);
+                                    offset += slice;
+                                    Interlocked.Add(ref _pendingBulkBytes, -slice);
+
+                                    if (_testBulkLimitBps > 0 && !_disposed)
+                                    {
+                                        double targetMs = slice * 1000.0 / _testBulkLimitBps;
+                                        double elapsedMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+                                        int sleepMs = (int)Math.Round(targetMs - elapsedMs);
+                                        if (sleepMs > 0)
+                                            Thread.Sleep(sleepMs);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                if (offset < frame.Length)
+                                    Interlocked.Add(ref _pendingBulkBytes, -(frame.Length - offset));
+                            }
+                        }
+                        else
+                        {
+                            Stream.Write(frame, 0, frame.Length);
+                        }
+
+                        if (queuesEmptyAfter && !_disposed)
+                            Stream.Flush();
+                    }
+                }
+                catch
+                {
+                    if (!_disposed)
+                        _faulted = true;
+                }
+                finally
+                {
+                    if (_disposed || _faulted)
+                        Interlocked.Exchange(ref _pendingBulkBytes, 0);
+                    lock (_sync)
+                    {
+                        Monitor.PulseAll(_sync);
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                lock (_sync)
+                {
+                    _cmdQueue.Clear();
+                    _unrelQueue.Clear();
+                    _bulkQueue.Clear();
+                    Interlocked.Exchange(ref _pendingBulkBytes, 0);
+                    Monitor.PulseAll(_sync);
+                }
+                try { Stream?.Close(); } catch { }
+                try { Client?.Close(); } catch { }
+            }
+        }
+
+        private sealed class TcpPeerBwState
+        {
+            public long ConnectedTs;
+            public double BaseRttMs = -1.0;
+            public uint MeasuredBulkKbps;
+            public long LastProbeSentTs;
+            public ushort NextProbeId = 1;
+            public bool WarmupDone;
+            public ushort RxProbeId;
+            public long RxFirstTs;
+            public long RxLastTs;
+            public int RxTotalBytes;
+        }
+
+        private const int TcpBwProbeChunks = 12;
+        private const int TcpBwProbePadBytes = 2716; // ~32 KB burst
+        private const int MaxTcpFallbackBatchPayloadBytes = 48 * 1024;
+        private static readonly byte[] SharedTcpProbePad = new byte[TcpBwProbePadBytes];
+
         private TcpListener _listener;
         private bool _dualStack;
         private readonly List<(TcpClient Client, NetworkStream Stream, long AcceptedAtTicks)> _pendingAccepts = new List<(TcpClient, NetworkStream, long)>();
-        private readonly List<(byte PlayerId, TcpClient Client, NetworkStream Stream)> _clients = new List<(byte, TcpClient, NetworkStream)>();
+        private readonly List<TcpPeerSendWorker> _clients = new List<TcpPeerSendWorker>();
         private TcpClient _clientToHost;
         private NetworkStream _streamToHost;
-        private string _lastRemoteEndpoint = "127.0.0.1";
+        private TcpPeerSendWorker _hostSendWorker;
+        private DirectFastPathManager _direct;
+        private readonly ConcurrentQueue<Action> _mainThreadActions = new ConcurrentQueue<Action>();
+        private readonly Dictionary<byte, TcpPeerBwState> _tcpPeerBw = new Dictionary<byte, TcpPeerBwState>();
+        private readonly Dictionary<byte, bool> _pinnedSnapshotUseSidecar = new Dictionary<byte, bool>();
+        private long _nextDirectRetryTs;
         private readonly List<PeerInfo> _peers = new List<PeerInfo>();
         private int _maxPlayers = 3;
+
+        private bool ShouldEnableDirectSidecar =>
+            IsLanMode || string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_LOOPBACK_MP_PROBE"), "1", StringComparison.Ordinal);
+
+        /// <summary>
+        /// When true, this transport is used as a plain LAN TCP transport (bind 0.0.0.0 / join IP:port)
+        /// instead of same-machine loopback testing. The wire protocol is identical.
+        /// </summary>
+        public bool IsLanMode { get; set; }
+        public string BindAddress { get; set; } = "127.0.0.1";
+        public int ListenPort { get; set; } = DefaultPort;
+        public string JoinAddress { get; set; } = "127.0.0.1";
+        public int JoinPort { get; set; } = DefaultPort;
+        public string ConnectedRemoteAddress { get; private set; } = string.Empty;
+
+        /// <summary>
+        /// Client-side hint: target is loopback/private LAN, so the host should not
+        /// apply WAN-sized input delay. Hosts read this from the handshake request.
+        /// </summary>
+        public bool IsLoopbackOrPrivateLanTarget => !IsLanMode || IsLoopbackOrPrivateAddress(JoinAddress);
 
         /// <summary>
         /// Optional callback returning current Host lobby phase byte for non-intrusive LobbyProbeAck replies.
@@ -132,23 +404,33 @@ namespace TABCoopMod.Networking
         }
 
         /// <summary>
-        /// Explicit bind address/port transport. Pass <see cref="IPAddress.Any"/> to accept
-        /// connections from other machines on the LAN (native LAN co-op mode).
+        /// Explicit bind address/port transport. Pass <see cref="IPAddress.Any"/> (or
+        /// <see cref="IPAddress.IPv6Any"/>) to accept connections from other machines on the LAN
+        /// (native LAN co-op mode).
+        /// State is normalised into the upstream <see cref="BindAddress"/> / <see cref="ListenPort"/>
+        /// property group so a transport has exactly one source of truth for its endpoint.
         /// </summary>
         public LocalTcpLoopbackTransport(IPAddress bindAddress, int port)
         {
-            _bindAddress = bindAddress ?? IPAddress.Loopback;
-            _port = port > 0 && port <= 65535 ? port : DefaultPort;
+            IPAddress bind = bindAddress ?? IPAddress.Loopback;
+            BindAddress = bind.ToString();
+            ListenPort = port > 0 && port <= 65535 ? port : DefaultPort;
+            // Fork behaviour preserved: binding a non-loopback endpoint *is* LAN mode, and the
+            // unified IsLanMode flag now drives the LAN paths (send-worker socket buffer sizing,
+            // dual-stack listener, direct sidecar, firewall open).
+            IsLanMode = !IPAddress.IsLoopback(bind);
+            JoinAddress = BindAddress;
+            JoinPort = ListenPort;
         }
 
-        /// <summary>True when this transport is bound to a non-loopback (LAN) endpoint.</summary>
-        public bool IsLanBound => _bindAddress != null && !IPAddress.IsLoopback(_bindAddress);
+        /// <summary>
+        /// Alias kept for the LAN UI call sites (<c>CoopSessionManager</c>). Semantically identical
+        /// to <see cref="IsLanMode"/> since the constructor derives it from the bind address.
+        /// </summary>
+        public bool IsLanBound => IsLanMode;
 
         /// <summary>The port this transport binds/listens or connects to.</summary>
-        public int Port => _port;
-
-        /// <summary>The bind address used when hosting.</summary>
-        public IPAddress BindAddress => _bindAddress;
+        public int Port => ListenPort;
 
         /// <summary>
         /// One locally assigned IPv4 address together with the adapter that owns it, so the UI can
@@ -382,6 +664,26 @@ namespace TABCoopMod.Networking
             IPAddress parsed;
             return IPAddress.TryParse(text.Trim(), out parsed)
                    && parsed.AddressFamily == AddressFamily.InterNetworkV6;
+        }
+
+        /// <summary>
+        /// Bracket-wraps an IPv6 literal so a displayed endpoint stays copy-pasteable.
+        /// </summary>
+        private static string FormatHostForDisplay(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return string.Empty;
+            return IsIPv6Literal(host) ? "[" + host + "]" : host;
+        }
+
+        /// <summary>
+        /// "host:port" with IPv6 literals bracketed ("[240e:345::1]:27099"), so the string a peer
+        /// sees is the exact string that <see cref="ParseEndpoint"/> accepts back.
+        /// </summary>
+        public static string FormatEndpoint(string host, int port)
+        {
+            string h = FormatHostForDisplay((host ?? string.Empty).Trim());
+            if (h.Length == 0) h = "127.0.0.1";
+            return h + ":" + (port > 0 ? port : DefaultPort);
         }
 
         /// <summary>
@@ -644,12 +946,120 @@ namespace TABCoopMod.Networking
         public IReadOnlyList<PeerInfo> ConnectedPeers => _peers;
 
         public bool IsDirectConnected => IsActive;
-        public string ActivePathSummary =>
-            IsLanBound ? (IsHost ? $"LAN ({_bindAddress}:{_port})" : $"LAN ({_lastRemoteEndpoint})")
-                       : "Local Loopback (127.0.0.1)";
+        public string ActivePathSummary
+        {
+            get
+            {
+                if (!IsLanMode) return "Local Loopback (127.0.0.1)";
+                string target = IsHost
+                    ? FormatEndpoint(BindAddress, ListenPort)
+                    : FormatEndpoint(JoinAddress, JoinPort);
+                if (!IsHost && !string.IsNullOrEmpty(ConnectedRemoteAddress)
+                    && !string.Equals(ConnectedRemoteAddress, JoinAddress, StringComparison.Ordinal))
+                    target += $" [{ConnectedRemoteAddress}]";
+                return $"LAN TCP ({target})";
+            }
+        }
         public double ActiveDirectRttMs => 0.0;
-        public string GetDebugStatsLine() =>
-            $"LocalTcpLoopback(Active={IsActive}, Peers={_peers.Count}, Bind={_bindAddress}:{_port}, Lan={IsLanBound})";
+        public string GetDebugStatsLine()
+        {
+            long totalBulkPending = 0;
+            if (IsHost)
+            {
+                for (int i = 0; i < _clients.Count; i++)
+                {
+                    totalBulkPending += _clients[i].PendingBulkBytes;
+                    if (_direct != null && _direct.TryGetPeerBulkPendingBytes(_clients[i].PeerId, out long dp))
+                        totalBulkPending += Math.Max(0L, dp);
+                }
+            }
+            else if (_hostSendWorker != null)
+            {
+                totalBulkPending = _hostSendWorker.PendingBulkBytes;
+            }
+            // Fork extra: which endpoint this transport actually bound to, and whether it is a LAN
+            // (non-loopback) session — without it a "wrong IP" bug is invisible in the HUD.
+            string bindSuffix = IsLanMode
+                ? $", Bind={FormatEndpoint(BindAddress, ListenPort)}, Lan={IsLanMode}"
+                : string.Empty;
+            string baseLine = totalBulkPending > 0
+                ? $"LocalTcpLoopback(Active={IsActive}, Peers={_peers.Count}{bindSuffix}, qBulkKB={totalBulkPending / 1024})"
+                : $"LocalTcpLoopback(Active={IsActive}, Peers={_peers.Count}{bindSuffix})";
+            return _direct != null ? $"{baseLine} | {_direct.GetDebugStatsLine()}" : baseLine;
+        }
+
+        public bool TryGetPeerDiagnostics(byte peerPlayerId, out PeerConnectionDiag diag)
+        {
+            ResolvePeerBulkRoute(peerPlayerId, out _, out string bulkPath, out uint bulkKbps);
+            diag = new PeerConnectionDiag
+            {
+                PlayerId = peerPlayerId,
+                IsDirectUdp = false,
+                PathSummary = ActivePathSummary,
+                DirectRttMs = -1.0,
+                BulkPathSummary = bulkPath,
+                BulkKbps = bulkKbps
+            };
+            if (!IsActive) return false;
+            if (!IsHost) return peerPlayerId == 1;
+            for (int i = 0; i < _peers.Count; i++)
+            {
+                if (_peers[i].PlayerId == peerPlayerId) return true;
+            }
+            return false;
+        }
+
+        public bool TryGetPeerOutboundBulkPendingBytes(byte peerPlayerId, out long pendingBytes)
+        {
+            pendingBytes = 0;
+            if (!IsActive) return false;
+            bool found = false;
+            if (_direct != null && _direct.TryGetPeerBulkPendingBytes(peerPlayerId, out long directPending))
+            {
+                pendingBytes += Math.Max(0L, directPending);
+                found = true;
+            }
+            if (IsHost)
+            {
+                for (int i = 0; i < _clients.Count; i++)
+                {
+                    if (_clients[i].PeerId == peerPlayerId)
+                    {
+                        pendingBytes += _clients[i].PendingBulkBytes;
+                        return true;
+                    }
+                }
+                return found;
+            }
+            if (peerPlayerId == 1 && _hostSendWorker != null)
+            {
+                pendingBytes += _hostSendWorker.PendingBulkBytes;
+                return true;
+            }
+            return found;
+        }
+
+        private void ResolvePeerBulkRoute(byte peerPlayerId, out bool useDirectSidecar, out string bulkSummary, out uint bulkKbps)
+        {
+            useDirectSidecar = false;
+            string tcpLabel = ActivePathSummary;
+            uint tcpKbps = _tcpPeerBw.TryGetValue(peerPlayerId, out var tbw) ? tbw.MeasuredBulkKbps : 0;
+
+            if (_direct != null && _direct.TryGetPeerBulkRouteInfo(peerPlayerId, out string directSummary, out uint directKbps, out bool directActive) && directActive)
+            {
+                if ((tcpKbps > 0 && directKbps > (uint)(tcpKbps * 1.25))
+                    || (tcpKbps == 0 && directKbps >= 1024))
+                {
+                    useDirectSidecar = true;
+                    bulkSummary = directSummary;
+                    bulkKbps = directKbps;
+                    return;
+                }
+            }
+
+            bulkSummary = tcpLabel;
+            bulkKbps = tcpKbps;
+        }
 
         public event Action<byte, PacketType, BinaryReader> OnPacketReceived;
         public event Action<PeerInfo> OnPeerConnected;
@@ -665,43 +1075,72 @@ namespace TABCoopMod.Networking
             _peers.Clear();
             _peers.Add(new PeerInfo { PlayerId = 1, PlayerName = "HostPlayer", IsReady = true });
 
+            // Resolve the bind endpoint from the upstream property group. The fork constructor
+            // normalises its IPAddress into BindAddress, so "0.0.0.0" / "*" / "::" / a literal
+            // address all arrive here through one path.
+            IPAddress bindAddr = IPAddress.Loopback;
+            string bind = (BindAddress ?? string.Empty).Trim();
+            if (bind.Length > 0)
+            {
+                if (bind == "0.0.0.0" || bind == "*")
+                {
+                    bindAddr = IPAddress.Any;
+                }
+                else if (bind == "::")
+                {
+                    bindAddr = IPAddress.IPv6Any;
+                }
+                else if (!IPAddress.TryParse(bind, out bindAddr))
+                {
+                    bindAddr = IPAddress.Any;
+                }
+            }
+
+            int port = (ListenPort > 0 && ListenPort <= 65535) ? ListenPort : DefaultPort;
+            bool started = false;
+            _dualStack = false;
             // Dual-stack hosting. Binding only IPAddress.Any (IPv4) makes the room unreachable for
             // anyone whose path to us is IPv6 -- which is the common case behind carrier-grade NAT
             // (IPv4 100.64/10), where the host has a routable 240e::/IPv6 address but no reachable
             // IPv4 address at all. IPv6Any with DualMode=true accepts IPv4 *and* IPv6 clients on the
             // same port, and still leaves Loopback-only sessions untouched.
-            if (IPAddress.Any.Equals(_bindAddress))
+            if (IsLanMode && (bindAddr.Equals(IPAddress.Any) || bindAddr.Equals(IPAddress.IPv6Any)))
             {
                 try
                 {
-                    var v6 = new TcpListener(IPAddress.IPv6Any, _port);
-                    v6.Server.DualMode = true;
-                    v6.Server.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, false);
-                    v6.Start();
-                    _listener = v6;
+                    var dualListener = new TcpListener(IPAddress.IPv6Any, port);
+                    dualListener.Server.DualMode = true;
+                    // Belt and suspenders: some dual-mode stacks still honour IPV6_V6ONLY from the
+                    // machine default unless it is cleared explicitly.
+                    dualListener.Server.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, false);
+                    dualListener.Start();
+                    _listener = dualListener;
+                    bindAddr = IPAddress.IPv6Any;
                     _dualStack = true;
+                    started = true;
                 }
                 catch (Exception ex)
                 {
                     ModLogger.Warn($"[LocalTcpLoopbackTransport] Dual-stack listen failed ({ex.Message}); falling back to IPv4-only.");
-                    _listener = new TcpListener(IPAddress.Any, _port);
-                    _listener.Start();
+                    if (bindAddr.Equals(IPAddress.IPv6Any)) bindAddr = IPAddress.Any;
                 }
             }
-            else
+
+            if (!started)
             {
-                _listener = new TcpListener(_bindAddress, _port);
+                _listener = new TcpListener(bindAddr, port);
                 _listener.Start();
             }
-
             IsActive = true;
-            ModLogger.Info($"[LocalTcpLoopbackTransport] Host listening on {_bindAddress}:{_port} (Lan={IsLanBound}, DualStack={_dualStack})");
+            if (ShouldEnableDirectSidecar)
+                InitializeDirectSidecar(isHost: true);
+            ModLogger.Info($"[LocalTcpLoopbackTransport] Host listening on {bindAddr}:{port} (LanMode={IsLanMode}, DualStack={_dualStack}, DirectSidecar={_direct != null})");
 
-            if (IsLanBound)
+            if (IsLanMode)
             {
                 // Windows Firewall drops inbound TCP by default, which is indistinguishable from
                 // "no one is listening" for the joining player. Try to open it once per host start.
-                EnsureFirewallOpen(_port);
+                EnsureFirewallOpen(port);
             }
         }
 
@@ -712,96 +1151,168 @@ namespace TABCoopMod.Networking
             LocalPlayerId = 0; // Assigned by Host upon HandshakeAccept
             _peers.Clear();
 
+            // Fork ParseEndpoint understands "1.2.3.4", "1.2.3.4:27099", bare IPv6 ("240e:345::1")
+            // and bracketed IPv6 with a port ("[240e:345::1]:27099"); it is a superset of the
+            // inline upstream parser, so it is the single endpoint-parsing path here. When no
+            // explicit target is given, fall back to the JoinAddress/JoinPort property group.
             string host;
             int port;
-            // ParseEndpoint understands "1.2.3.4", "1.2.3.4:27099", bare IPv6 ("240e:345::1")
-            // and bracketed IPv6 with a port ("[240e:345::1]:27099").
-            ParseEndpoint(targetAddressOrSteamId, _port, out host, out port);
+            string target = targetAddressOrSteamId?.Trim();
+            if (!string.IsNullOrEmpty(target))
+            {
+                ParseEndpoint(target, (JoinPort > 0 && JoinPort <= 65535) ? JoinPort : DefaultPort, out host, out port);
+            }
+            else
+            {
+                host = string.IsNullOrWhiteSpace(JoinAddress) ? "127.0.0.1" : JoinAddress.Trim();
+                port = (JoinPort > 0 && JoinPort <= 65535) ? JoinPort : DefaultPort;
+            }
 
-            _lastRemoteEndpoint = IsIPv6Literal(host) ? $"[{host}]:{port}" : $"{host}:{port}";
-            // The socket family must match the target. A default TcpClient() is IPv4-only and
-            // throws ArgumentException ("address family not supported") for an IPv6 literal.
-            _clientToHost = IsIPv6Literal(host)
-                ? new TcpClient(AddressFamily.InterNetworkV6) { NoDelay = true }
-                : new TcpClient { NoDelay = true };
+            JoinAddress = host;
+            JoinPort = port;
+            ConnectedRemoteAddress = string.Empty;
+
+            // Bounded connect: a wrong IP or a firewalled host must surface as a clear error
+            // instead of blocking the render thread on the OS default (~21s SYN retries).
+            // TABCOOP_LAN_CONNECT_TIMEOUT_MS overrides the default budget.
+            int timeoutMs = ConnectTimeoutMs;
+            if (int.TryParse(Environment.GetEnvironmentVariable("TABCOOP_LAN_CONNECT_TIMEOUT_MS"), out int envTimeout) && envTimeout > 0)
+                timeoutMs = envTimeout;
+
             try
             {
-                // Bounded connect: a wrong IP or a firewalled host must surface as a clear error
-                // within a few seconds instead of blocking the render thread on the OS default
-                // (~21s SYN retries) or throwing a raw SocketException.
-                IAsyncResult ar = _clientToHost.BeginConnect(host, port, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(ConnectTimeoutMs))
-                {
-                    try { _clientToHost.Close(); } catch { }
-                    _clientToHost = null;
-                    throw new TimeoutException(
-                        $"连接 {_lastRemoteEndpoint} 超时（{ConnectTimeoutMs} ms 无响应）。" +
-                        "请确认房主已点【创建局域网房间】、双方在同一网段、" +
-                        "且房主放行了 TCP 27099 防火墙。");
-                }
-                _clientToHost.EndConnect(ar);
+                // ConnectTcpFastest resolves every A/AAAA record and races them, and creates each
+                // probe socket with the family of its candidate address -- an IPv6 literal therefore
+                // never reaches an IPv4-only TcpClient (which throws "address family not supported").
+                _clientToHost = ConnectTcpFastest(host, port, timeoutMs, out string connectedAddress);
+                ConnectedRemoteAddress = connectedAddress;
             }
-            catch (TimeoutException)
+            catch (TimeoutException ex)
             {
+                Dispose();
+                throw new TimeoutException(
+                    $"连接 {FormatEndpoint(host, port)} 超时（{timeoutMs} ms 无响应）。" +
+                    "请确认房主已点【创建局域网房间】、双方在同一网段、" +
+                    "且房主已放行 TCP 防火墙（IPv6 同样需要放行）。", ex);
+            }
+            catch (InvalidOperationException)
+            {
+                // ConnectTcpFastest already produced a Chinese, actionable message (DNS failure).
+                Dispose();
                 throw;
             }
             catch (Exception ex)
             {
-                try { if (_clientToHost != null) _clientToHost.Close(); } catch { }
-                _clientToHost = null;
+                Dispose();
                 throw new InvalidOperationException(
-                    $"无法连接 {_lastRemoteEndpoint} — {ex.Message}。" +
+                    $"无法连接 {FormatEndpoint(host, port)} — {ex.Message}。" +
                     "请确认房主已创建局域网房间、IP 填写正确、且未被防火墙拦截。", ex);
             }
 
             _streamToHost = _clientToHost.GetStream();
+            _hostSendWorker = new TcpPeerSendWorker(1, _clientToHost, _streamToHost, IsLanMode);
             IsActive = true;
+            if (ShouldEnableDirectSidecar)
+                InitializeDirectSidecar(isHost: false);
 
-            ModLogger.Info($"[LocalTcpLoopbackTransport] Connected to Host at {_lastRemoteEndpoint}, sending HandshakeRequest...");
+            ModLogger.Info($"[LocalTcpLoopbackTransport] Connected to Host at {FormatEndpoint(host, port)} ({ConnectedRemoteAddress}), sending HandshakeRequest...");
             SendToPeer(1, SendChannel.ReliableCommand, PacketType.HandshakeRequest, w =>
             {
                 w.Write(Environment.UserName ?? "ClientPlayer");
                 w.Write(ModInfo.Version);
+                w.Write(IsLoopbackOrPrivateLanTarget);
             });
+        }
+
+        private static byte[] SerializePayload(Action<BinaryWriter> writePayload)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                writePayload?.Invoke(w);
+                w.Flush();
+                return ms.ToArray();
+            }
+        }
+
+        private static byte[] BuildFrameFromPayload(byte senderId, PacketType type, byte[] payload)
+        {
+            int plen = payload?.Length ?? 0;
+            byte[] frame = new byte[8 + plen];
+            frame[0] = 0x54; // 'T'
+            frame[1] = 0x42; // 'B'
+            frame[2] = (byte)type;
+            frame[3] = senderId;
+            Buffer.BlockCopy(BitConverter.GetBytes(plen), 0, frame, 4, 4);
+            if (plen > 0)
+                Buffer.BlockCopy(payload, 0, frame, 8, plen);
+            return frame;
+        }
+
+        private void SendToPeerPayload(byte targetPlayerId, SendChannel channel, PacketType type, byte[] payload, byte[] prebuiltTcpFrame = null, bool forceTcpForSnapshot = false)
+        {
+            if (!IsActive) return;
+
+            bool isSnapshotBulk = type == PacketType.SnapshotBegin || type == PacketType.SnapshotChunk;
+            if (IsHost && isSnapshotBulk && !forceTcpForSnapshot && _direct != null)
+            {
+                bool useDirectSidecar;
+                if (type == PacketType.SnapshotBegin || !_pinnedSnapshotUseSidecar.TryGetValue(targetPlayerId, out useDirectSidecar))
+                {
+                    ResolvePeerBulkRoute(targetPlayerId, out useDirectSidecar, out string chosenBulk, out uint chosenKbps);
+                    _pinnedSnapshotUseSidecar[targetPlayerId] = useDirectSidecar;
+                    if (type == PacketType.SnapshotBegin)
+                    {
+                        ModLogger.Info($"[LocalTcpLoopbackTransport] Snapshot route for P{targetPlayerId}: BulkPath=\"{chosenBulk}\" ({chosenKbps:N0} KB/s, useDirectSidecar={useDirectSidecar}) | MatchCmdPath=\"{ActivePathSummary}\"");
+                    }
+                }
+                if (useDirectSidecar && _direct.TrySendPacket(targetPlayerId, SendChannel.ReliableOrdered, type, payload))
+                    return;
+            }
+
+            byte[] frame = prebuiltTcpFrame ?? BuildFrameFromPayload(LocalPlayerId, type, payload);
+            if (IsHost)
+            {
+                foreach (var c in _clients)
+                {
+                    if (c.PeerId == targetPlayerId)
+                    {
+                        c.Enqueue(channel, frame);
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                _hostSendWorker?.Enqueue(channel, frame);
+            }
         }
 
         public void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<BinaryWriter> writePayload)
         {
             if (!IsActive) return;
-            byte[] frame = BuildFrame(LocalPlayerId, type, writePayload);
-
-            if (IsHost)
-            {
-                foreach (var c in _clients)
-                {
-                    if (c.PlayerId == targetPlayerId)
-                    {
-                        TryWriteFrame(c.Stream, frame);
-                        break;
-                    }
-                }
-            }
-            else if (_streamToHost != null)
-            {
-                TryWriteFrame(_streamToHost, frame);
-            }
+            byte[] payload = SerializePayload(writePayload);
+            // Targeted SendToPeer for SnapshotBegin/SnapshotChunk is only invoked on SnapshotChunkRequest
+            // stall recovery; bypass Direct UDP sidecar so retransmitted chunks are guaranteed over TCP.
+            SendToPeerPayload(targetPlayerId, channel, type, payload, prebuiltTcpFrame: null, forceTcpForSnapshot: true);
         }
 
         public void Broadcast(SendChannel channel, PacketType type, Action<BinaryWriter> writePayload)
         {
             if (!IsActive) return;
-            byte[] frame = BuildFrame(LocalPlayerId, type, writePayload);
+            byte[] payload = SerializePayload(writePayload);
+            byte[] sharedTcpFrame = BuildFrameFromPayload(LocalPlayerId, type, payload);
 
             if (IsHost)
             {
-                foreach (var c in _clients)
+                for (int i = 0; i < _clients.Count; i++)
                 {
-                    TryWriteFrame(c.Stream, frame);
+                    SendToPeerPayload(_clients[i].PeerId, channel, type, payload, sharedTcpFrame, forceTcpForSnapshot: false);
                 }
             }
-            else if (_streamToHost != null)
+            else
             {
-                TryWriteFrame(_streamToHost, frame);
+                _hostSendWorker?.Enqueue(channel, sharedTcpFrame);
             }
         }
 
@@ -811,6 +1322,26 @@ namespace TABCoopMod.Networking
 
             try
             {
+                while (_mainThreadActions.TryDequeue(out var act))
+                {
+                    try { act(); } catch { }
+                }
+
+                if (_direct != null)
+                {
+                    PumpDirectSidecarRetry();
+                    while (_direct.TryDequeueIncoming(out var directPkt))
+                    {
+                        using (var ms = new MemoryStream(directPkt.Payload, false))
+                        using (var reader = new BinaryReader(ms))
+                        {
+                            OnPacketReceived?.Invoke(directPkt.SenderId, directPkt.Type, reader);
+                        }
+                    }
+                }
+
+                PumpTcpBandwidthProbes();
+
                 if (IsHost)
                 {
                     while (_listener != null && _listener.Pending())
@@ -864,12 +1395,17 @@ namespace TABCoopMod.Networking
                             byte assignedId = AllocateLowestFreePlayerId();
                             if (_peers.Count >= _maxPlayers || assignedId == 0)
                             {
+                                byte[] reject = BuildFrame(1, PacketType.JoinRejected,
+                                    w => w.Write("房间已满（最多 3 人）"));
+                                TryWriteFrame(pending.Stream, reject);
+                                ModLogger.Info($"[LocalTcpLoopbackTransport] Rejected client: room full ({_peers.Count}/{_maxPlayers}).");
                                 ClosePending(i);
                                 continue;
                             }
 
                             _pendingAccepts.RemoveAt(i);
-                            _clients.Add((assignedId, pending.Client, pending.Stream));
+                            var worker = new TcpPeerSendWorker(assignedId, pending.Client, pending.Stream, IsLanMode);
+                            _clients.Add(worker);
                             ModLogger.Info($"[LocalTcpLoopbackTransport] Accepted client connection -> Assigned PlayerId={assignedId}");
 
                             using (var ms = new MemoryStream(payload, false))
@@ -878,7 +1414,18 @@ namespace TABCoopMod.Networking
                                 HandleInternalOrDispatch(assignedId, pktType, reader);
                             }
 
-                            if (!ReadAvailableFrames(pending.Stream, assignedId))
+                            bool stillConnected = false;
+                            for (int c = 0; c < _clients.Count; c++)
+                            {
+                                if (_clients[c].PeerId == assignedId)
+                                {
+                                    stillConnected = true;
+                                    break;
+                                }
+                            }
+                            if (!stillConnected) continue;
+
+                            if (worker.IsFaulted || !ReadAvailableFrames(pending.Stream, assignedId))
                             {
                                 RemoveClientById(assignedId);
                             }
@@ -891,11 +1438,14 @@ namespace TABCoopMod.Networking
                     for (int i = _clients.Count - 1; i >= 0; i--)
                     {
                         var entry = _clients[i];
-                        if (!ReadAvailableFrames(entry.Stream, entry.PlayerId) || IsSocketDisconnected(entry.Client))
+                        if (entry.IsFaulted || !ReadAvailableFrames(entry.Stream, entry.PeerId) || IsSocketDisconnected(entry.Client))
                         {
-                            byte deadId = entry.PlayerId;
-                            try { entry.Stream?.Close(); entry.Client?.Close(); } catch { }
+                            byte deadId = entry.PeerId;
+                            entry.Dispose();
                             _clients.RemoveAt(i);
+                            _tcpPeerBw.Remove(deadId);
+                            _pinnedSnapshotUseSidecar.Remove(deadId);
+                            _direct?.RemovePeer(deadId);
                             _peers.RemoveAll(p => p.PlayerId == deadId);
                             OnPeerDisconnected?.Invoke(deadId);
                         }
@@ -903,7 +1453,9 @@ namespace TABCoopMod.Networking
                 }
                 else if (_streamToHost != null)
                 {
-                    if (!ReadAvailableFrames(_streamToHost, 1) || IsSocketDisconnected(_clientToHost))
+                    if ((_hostSendWorker != null && _hostSendWorker.IsFaulted)
+                        || !ReadAvailableFrames(_streamToHost, 1)
+                        || IsSocketDisconnected(_clientToHost))
                     {
                         ModLogger.Warn("[LocalTcpLoopbackTransport] Disconnected from Host.");
                         Dispose();
@@ -926,7 +1478,7 @@ namespace TABCoopMod.Networking
                 bool used = false;
                 for (int i = 0; i < _clients.Count; i++)
                 {
-                    if (_clients[i].PlayerId == id) { used = true; break; }
+                    if (_clients[i].PeerId == id) { used = true; break; }
                 }
                 if (!used)
                 {
@@ -947,19 +1499,165 @@ namespace TABCoopMod.Networking
             try { p.Stream?.Close(); p.Client?.Close(); } catch { }
         }
 
+        public void DisconnectPeer(byte playerId)
+        {
+            if (!IsHost || playerId == 0 || playerId == 1) return;
+            for (int i = _clients.Count - 1; i >= 0; i--)
+            {
+                if (_clients[i].PeerId == playerId)
+                {
+                    var entry = _clients[i];
+                    entry.FlushCommandsBrief(50);
+                    entry.Dispose();
+                    _clients.RemoveAt(i);
+                }
+            }
+            _tcpPeerBw.Remove(playerId);
+            _pinnedSnapshotUseSidecar.Remove(playerId);
+            _direct?.RemovePeer(playerId);
+            _peers.RemoveAll(p => p.PlayerId == playerId);
+        }
+
         private void RemoveClientById(byte playerId)
         {
             for (int i = _clients.Count - 1; i >= 0; i--)
             {
-                if (_clients[i].PlayerId == playerId)
+                if (_clients[i].PeerId == playerId)
                 {
                     var entry = _clients[i];
-                    try { entry.Stream?.Close(); entry.Client?.Close(); } catch { }
+                    entry.Dispose();
                     _clients.RemoveAt(i);
                 }
             }
+            _tcpPeerBw.Remove(playerId);
+            _pinnedSnapshotUseSidecar.Remove(playerId);
+            _direct?.RemovePeer(playerId);
             _peers.RemoveAll(p => p.PlayerId == playerId);
             OnPeerDisconnected?.Invoke(playerId);
+        }
+
+        /// <summary>
+        /// A public LAN/frp hostname can resolve to multiple IPs with very different routes.
+        /// Connect to all resolved addresses in parallel and keep the first TCP handshake that
+        /// succeeds, so a slow/bad A record cannot mask a nearby one.
+        /// </summary>
+        private static TcpClient ConnectTcpFastest(string host, int port, int timeoutMs, out string connectedAddress)
+        {
+            connectedAddress = string.Empty;
+            IPAddress[] addresses;
+            try
+            {
+                addresses = Dns.GetHostAddresses(host);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException($"解析 {host} 失败。", ex);
+            }
+
+            const int maxWaitHandles = 64;
+            var pending = new List<(TcpClient Client, IAsyncResult Result, WaitHandle WaitHandle, IPAddress Address)>();
+            if (addresses != null)
+            {
+                foreach (var address in addresses)
+                {
+                    if (address == null) continue;
+                    if (pending.Count >= maxWaitHandles) break;
+                    TcpClient client = null;
+                    try
+                    {
+                        client = new TcpClient(address.AddressFamily) { NoDelay = true };
+                        var result = client.BeginConnect(address, port, null, null);
+                        pending.Add((client, result, result.AsyncWaitHandle, address));
+                    }
+                    catch
+                    {
+                        try { client?.Close(); } catch { }
+                    }
+                }
+            }
+
+            if (pending.Count == 0)
+                throw new TimeoutException($"连接 {host}:{port} 失败：没有可用地址。");
+
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            TcpClient winner = null;
+            while (pending.Count > 0)
+            {
+                int remaining = timeoutMs - (int)started.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+
+                var handles = new WaitHandle[pending.Count];
+                for (int i = 0; i < pending.Count; i++) handles[i] = pending[i].WaitHandle;
+
+                int index;
+                try
+                {
+                    index = WaitHandle.WaitAny(handles, remaining);
+                }
+                catch
+                {
+                    break;
+                }
+                if (index == WaitHandle.WaitTimeout) break;
+
+                var entry = pending[index];
+                pending.RemoveAt(index);
+                try
+                {
+                    entry.Client.EndConnect(entry.Result);
+                    winner = entry.Client;
+                    connectedAddress = entry.Address.ToString();
+                    try { entry.WaitHandle?.Close(); } catch { }
+                    break;
+                }
+                catch
+                {
+                    try { entry.WaitHandle?.Close(); } catch { }
+                    try { entry.Client.Close(); } catch { }
+                }
+            }
+
+            foreach (var entry in pending)
+            {
+                try { entry.WaitHandle?.Close(); } catch { }
+                try { entry.Client.Close(); } catch { }
+            }
+
+            if (winner == null)
+                throw new TimeoutException($"连接 {host}:{port} 超时（{timeoutMs}ms）。");
+            return winner;
+        }
+
+        private static bool IsLoopbackOrPrivateAddress(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            host = host.Trim();
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+            return IPAddress.TryParse(host, out var ip) && IsLoopbackOrPrivateAddress(ip);
+        }
+
+        private static bool IsLoopbackOrPrivateAddress(IPAddress ip)
+        {
+            if (ip == null) return false;
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            if (IPAddress.IsLoopback(ip)) return true;
+
+            if (ip.AddressFamily == AddressFamily.InterNetwork)
+            {
+                byte[] b = ip.GetAddressBytes();
+                return b[0] == 10
+                    || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+                    || (b[0] == 192 && b[1] == 168)
+                    || (b[0] == 169 && b[1] == 254);
+            }
+
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal) return true;
+                byte[] b = ip.GetAddressBytes();
+                return (b[0] & 0xFE) == 0xFC;
+            }
+            return false;
         }
 
         private static bool IsSocketDisconnected(TcpClient client)
@@ -1232,6 +1930,11 @@ namespace TABCoopMod.Networking
                     var pktType = (PacketType)header[2];
                     byte senderId = header[3] != 0 ? header[3] : defaultSenderId;
                     int payloadLen = BitConverter.ToInt32(header, 4);
+                    if (payloadLen < 0 || payloadLen > 16 * 1024 * 1024)
+                    {
+                        ModLogger.Warn($"[LocalTcpLoopbackTransport] Invalid TCP frame payloadLen={payloadLen}; closing stream.");
+                        return false;
+                    }
 
                     byte[] payload = new byte[payloadLen];
                     int offset = 0;
@@ -1262,14 +1965,24 @@ namespace TABCoopMod.Networking
             {
                 string clientName = reader.ReadString();
                 string version = reader.ReadString();
+                bool clientLocalLan = reader.BaseStream.Position < reader.BaseStream.Length
+                    && reader.ReadBoolean();
                 bool versionMatched = string.Equals(version, ModInfo.Version, StringComparison.Ordinal);
                 if (!versionMatched)
                     ModLogger.Warn($"[LocalTcpLoopbackTransport] Version mismatch! Host={ModInfo.Version}, Client({clientName})={version}");
                 else
-                    ModLogger.Info($"[LocalTcpLoopbackTransport] Handshake from {clientName} (ver={version}).");
-                var peer = new PeerInfo { PlayerId = senderId, PlayerName = $"{clientName}#{senderId}", IsReady = false };
+                    ModLogger.Info($"[LocalTcpLoopbackTransport] Handshake from {clientName} (ver={version}, localLan={clientLocalLan}).");
+                var peer = new PeerInfo
+                {
+                    PlayerId = senderId,
+                    FactionSlot = senderId,
+                    PlayerName = $"{clientName}#{senderId}",
+                    IsReady = false,
+                    IsLocalOrPrivateLan = clientLocalLan
+                };
                 _peers.RemoveAll(p => p.PlayerId == senderId);
                 _peers.Add(peer);
+                _tcpPeerBw[senderId] = new TcpPeerBwState { ConnectedTs = Stopwatch.GetTimestamp() };
 
                 SendToPeer(senderId, SendChannel.ReliableCommand, PacketType.HandshakeAccept, w =>
                 {
@@ -1282,7 +1995,17 @@ namespace TABCoopMod.Networking
                         w.Write(p.IsReady);
                     }
                     w.Write(ModInfo.Version);
+                    w.Write((byte)_peers.Count);
+                    foreach (var p in _peers)
+                        w.Write(p.EffectiveFactionSlot);
                 });
+
+                if (_direct != null)
+                {
+                    _direct.SetLocalPlayerId(LocalPlayerId);
+                    _direct.RefreshExternalCandidatesAsync();
+                    SendDirectCandidatesOverTcp(senderId);
+                }
 
                 OnPeerConnected?.Invoke(peer);
                 if (!versionMatched)
@@ -1297,9 +2020,11 @@ namespace TABCoopMod.Networking
                 _peers.Clear();
                 for (int i = 0; i < count; i++)
                 {
+                    byte pid = reader.ReadByte();
                     _peers.Add(new PeerInfo
                     {
-                        PlayerId = reader.ReadByte(),
+                        PlayerId = pid,
+                        FactionSlot = pid,
                         PlayerName = reader.ReadString(),
                         IsReady = reader.ReadBoolean()
                     });
@@ -1307,6 +2032,22 @@ namespace TABCoopMod.Networking
                 string hostVersion = reader.BaseStream.Position < reader.BaseStream.Length
                     ? reader.ReadString()
                     : "<=0.1.2";
+                if (reader.BaseStream.Position < reader.BaseStream.Length)
+                {
+                    byte slotCount = reader.ReadByte();
+                    for (int i = 0; i < slotCount && reader.BaseStream.Position < reader.BaseStream.Length; i++)
+                    {
+                        byte slot = reader.ReadByte();
+                        if (i < _peers.Count && slot >= 1 && slot <= 3)
+                            _peers[i].FactionSlot = slot;
+                    }
+                }
+                if (_direct != null)
+                {
+                    _direct.SetLocalPlayerId(LocalPlayerId);
+                    _direct.RefreshExternalCandidatesAsync();
+                    SendDirectCandidatesOverTcp(1);
+                }
                 ModLogger.Info($"[LocalTcpLoopbackTransport] HandshakeAccepted! LocalPlayerId={LocalPlayerId}, Peers={_peers.Count}, HostVer={hostVersion}");
                 OnPeerConnected?.Invoke(_peers.Find(p => p.PlayerId == LocalPlayerId));
                 if (!string.Equals(hostVersion, ModInfo.Version, StringComparison.Ordinal))
@@ -1318,7 +2059,408 @@ namespace TABCoopMod.Networking
                 return;
             }
 
+            if (pktType == PacketType.DirectEndpointExchange)
+            {
+                HandleDirectEndpointExchangeOverTcp(senderId, reader);
+                return;
+            }
+            if (pktType == PacketType.DirectCutoverSync)
+            {
+                HandleDirectCutoverSyncOverTcp(senderId, reader);
+                return;
+            }
+            if (pktType == PacketType.DirectFallbackBatch)
+            {
+                HandleDirectFallbackBatchOverTcp(senderId, reader);
+                return;
+            }
+            if (pktType == PacketType.BandwidthProbeChunk)
+            {
+                HandleTcpBandwidthProbeChunk(senderId, reader);
+                return;
+            }
+            if (pktType == PacketType.BandwidthProbeAck)
+            {
+                HandleTcpBandwidthProbeAck(senderId, reader);
+                return;
+            }
+
             OnPacketReceived?.Invoke(senderId, pktType, reader);
+        }
+
+        private void InitializeDirectSidecar(bool isHost)
+        {
+            DisposeDirectSidecar();
+            try
+            {
+                _direct = new DirectFastPathManager(isHost);
+                _direct.SetLocalPlayerId(LocalPlayerId);
+                _direct.LocalCandidatesUpdated = (cands, token) =>
+                    _mainThreadActions.Enqueue(() => BroadcastDirectCandidatesOverTcp(cands, token));
+                _direct.PeerDirectCutoverNeeded = (peerId, _) =>
+                    _mainThreadActions.Enqueue(() => SendDirectCutoverOverTcp(peerId));
+                _direct.PeerFallbackTriggered = (peerId, msgs) =>
+                    _mainThreadActions.Enqueue(() => SendFallbackBatchOverTcp(peerId, msgs));
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[LocalTcpLoopbackTransport] DirectFastPath sidecar init skipped (TCP remains active): {ex.Message}");
+                _direct = null;
+            }
+        }
+
+        private void DisposeDirectSidecar()
+        {
+            _nextDirectRetryTs = 0;
+            while (_mainThreadActions.TryDequeue(out _)) { }
+            try { _direct?.Dispose(); } catch { }
+            _direct = null;
+        }
+
+        private void PumpDirectSidecarRetry()
+        {
+            if (_direct == null || !IsActive || _clients.Count == 0) return;
+            if (!_direct.HasUnverifiedPeers()) return;
+            long nowTs = Stopwatch.GetTimestamp();
+            double swToMs = 1000.0 / Stopwatch.Frequency;
+            if (_nextDirectRetryTs != 0 && (nowTs - _nextDirectRetryTs) * swToMs < 3500.0)
+                return;
+            _nextDirectRetryTs = nowTs;
+            _direct.RefreshExternalCandidatesAsync();
+            var cands = _direct.GetLocalCandidatesSnapshot();
+            if (cands != null && cands.Count > 0)
+            {
+                for (int i = 0; i < _clients.Count; i++)
+                {
+                    byte pid = _clients[i].PeerId;
+                    if (!_direct.IsPeerDirectActive(pid))
+                        SendDirectCandidatesPayloadOverTcp(pid, cands, _direct.SessionToken);
+                }
+            }
+        }
+
+        private void SendDirectCandidatesOverTcp(byte targetPlayerId)
+        {
+            if (_direct == null || targetPlayerId == 0) return;
+            var cands = _direct.GetLocalCandidatesSnapshot();
+            SendDirectCandidatesPayloadOverTcp(targetPlayerId, cands, _direct.SessionToken);
+        }
+
+        private void BroadcastDirectCandidatesOverTcp(IReadOnlyList<DirectEndpointCandidate> cands, ulong token)
+        {
+            if (!IsActive || _direct == null || cands == null || cands.Count == 0) return;
+            if (IsHost)
+            {
+                for (int i = 0; i < _clients.Count; i++)
+                    SendDirectCandidatesPayloadOverTcp(_clients[i].PeerId, cands, token);
+            }
+            else if (LocalPlayerId != 0)
+            {
+                SendDirectCandidatesPayloadOverTcp(1, cands, token);
+            }
+        }
+
+        private void SendDirectCandidatesPayloadOverTcp(byte targetPlayerId, IReadOnlyList<DirectEndpointCandidate> cands, ulong token)
+        {
+            if (cands == null || cands.Count == 0) return;
+            SendToPeer(targetPlayerId, SendChannel.ReliableCommand, PacketType.DirectEndpointExchange, w =>
+            {
+                w.Write(token);
+                int maxCount = Math.Min(cands.Count, 24);
+                w.Write((byte)maxCount);
+                for (int i = 0; i < maxCount; i++)
+                {
+                    var c = cands[i];
+                    byte[] ipBytes = c.Address.GetAddressBytes();
+                    w.Write((byte)c.Kind);
+                    w.Write((byte)ipBytes.Length);
+                    w.Write(ipBytes);
+                    w.Write((ushort)c.Port);
+                }
+            });
+        }
+
+        private void HandleDirectEndpointExchangeOverTcp(byte senderId, BinaryReader reader)
+        {
+            if (_direct == null || senderId == 0) return;
+            ulong token = reader.ReadUInt64();
+            byte count = reader.ReadByte();
+            var list = new List<DirectEndpointCandidate>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var kind = (DirectCandidateKind)reader.ReadByte();
+                byte ipLen = reader.ReadByte();
+                byte[] ipBytes = reader.ReadBytes(ipLen);
+                ushort port = reader.ReadUInt16();
+                if (ipBytes.Length == 4 || ipBytes.Length == 16)
+                {
+                    list.Add(new DirectEndpointCandidate
+                    {
+                        Kind = kind,
+                        Address = new IPAddress(ipBytes),
+                        Port = port
+                    });
+                }
+            }
+            _direct.SetRemotePeerCandidates(senderId, token, list);
+        }
+
+        private void SendDirectCutoverOverTcp(byte peerId)
+        {
+            if (!IsActive || _direct == null || peerId == 0 || _direct.IsPeerDirectActive(peerId)) return;
+            _direct.GetTxNextSeqs(peerId, out uint cmdNextSeq, out uint bulkNextSeq);
+            SendToPeer(peerId, SendChannel.ReliableCommand, PacketType.DirectCutoverSync, w =>
+            {
+                w.Write((byte)0);
+                w.Write(cmdNextSeq);
+                w.Write(bulkNextSeq);
+            });
+        }
+
+        private void HandleDirectCutoverSyncOverTcp(byte senderId, BinaryReader reader)
+        {
+            if (senderId == 0 || _direct == null) return;
+            byte phase = reader.ReadByte();
+            if (reader.BaseStream.Position + 8 <= reader.BaseStream.Length)
+            {
+                uint remoteCmdNextSeq = reader.ReadUInt32();
+                uint remoteBulkNextSeq = reader.ReadUInt32();
+                _direct.SyncRxExpectedSeq(senderId, remoteCmdNextSeq, remoteBulkNextSeq);
+            }
+            if (phase == 0)
+            {
+                _direct.GetTxNextSeqs(senderId, out uint cmdNextSeq, out uint bulkNextSeq);
+                SendToPeer(senderId, SendChannel.ReliableCommand, PacketType.DirectCutoverSync, w =>
+                {
+                    w.Write((byte)1);
+                    w.Write(cmdNextSeq);
+                    w.Write(bulkNextSeq);
+                });
+                return;
+            }
+            _direct.EnableDirectTxAfterBarrier(senderId, true);
+        }
+
+        private void SendFallbackBatchOverTcp(byte peerId, List<DirectFastPathManager.FallbackMessage> msgs)
+        {
+            if (!IsActive || msgs == null || msgs.Count == 0) return;
+            uint cmdNextSeq = 1;
+            uint bulkNextSeq = 1;
+            _direct?.GetTxNextSeqs(peerId, out cmdNextSeq, out bulkNextSeq);
+
+            int idx = 0;
+            while (idx < msgs.Count)
+            {
+                int batchStart = idx;
+                int batchBytes = 0;
+                while (idx < msgs.Count)
+                {
+                    int entryBytes = 10 + (msgs[idx].Payload?.Length ?? 0);
+                    if (idx > batchStart && batchBytes + entryBytes > MaxTcpFallbackBatchPayloadBytes)
+                        break;
+                    batchBytes += entryBytes;
+                    idx++;
+                }
+
+                int batchCount = idx - batchStart;
+                SendToPeer(peerId, SendChannel.ReliableOrdered, PacketType.DirectFallbackBatch, w =>
+                {
+                    w.Write(cmdNextSeq);
+                    w.Write(bulkNextSeq);
+                    w.Write((ushort)batchCount);
+                    for (int i = batchStart; i < idx; i++)
+                    {
+                        var m = msgs[i];
+                        w.Write(m.MsgId);
+                        w.Write((byte)m.Channel);
+                        w.Write((byte)m.Type);
+                        byte[] payload = m.Payload ?? Array.Empty<byte>();
+                        w.Write(payload.Length);
+                        if (payload.Length > 0) w.Write(payload);
+                    }
+                });
+            }
+        }
+
+        private void HandleDirectFallbackBatchOverTcp(byte senderId, BinaryReader reader)
+        {
+            uint remoteCmdNextSeq = reader.ReadUInt32();
+            uint remoteBulkNextSeq = reader.ReadUInt32();
+            _direct?.SyncRxExpectedSeq(senderId, remoteCmdNextSeq, remoteBulkNextSeq);
+
+            ushort count = reader.ReadUInt16();
+            for (int i = 0; i < count; i++)
+            {
+                uint msgId = reader.ReadUInt32();
+                var channel = (SendChannel)reader.ReadByte();
+                var innerType = (PacketType)reader.ReadByte();
+                int len = reader.ReadInt32();
+                byte[] payload = len > 0 ? reader.ReadBytes(len) : Array.Empty<byte>();
+
+                if (_direct != null && _direct.WasMessageDeliveredViaDirect(senderId, channel, msgId))
+                    continue;
+
+                using (var ms = new MemoryStream(payload, false))
+                using (var innerReader = new BinaryReader(ms))
+                {
+                    OnPacketReceived?.Invoke(senderId, innerType, innerReader);
+                }
+            }
+        }
+
+        private void PumpTcpBandwidthProbes()
+        {
+            if (!IsActive || !IsHost || !ShouldEnableDirectSidecar || _clients.Count == 0) return;
+            long nowTs = Stopwatch.GetTimestamp();
+            double swToMs = 1000.0 / Stopwatch.Frequency;
+
+            for (int c = 0; c < _clients.Count; c++)
+            {
+                var worker = _clients[c];
+                byte pid = worker.PeerId;
+                if (worker.PendingBulkBytes > 0) continue;
+                if (_direct != null && _direct.TryGetPeerBulkPendingBytes(pid, out long dp) && dp > 0) continue;
+
+                if (!_tcpPeerBw.TryGetValue(pid, out var st))
+                {
+                    st = new TcpPeerBwState { ConnectedTs = nowTs };
+                    _tcpPeerBw[pid] = st;
+                }
+
+                double sinceConnectMs = (nowTs - st.ConnectedTs) * swToMs;
+                if (sinceConnectMs < 900.0) continue;
+
+                double sinceLastProbeMs = st.LastProbeSentTs > 0 ? (nowTs - st.LastProbeSentTs) * swToMs : double.MaxValue;
+                bool needsWarmup = !st.WarmupDone && sinceLastProbeMs >= 4000.0;
+                bool needsBurst = st.WarmupDone && st.MeasuredBulkKbps == 0 && sinceLastProbeMs >= 6000.0;
+                bool needsRefresh = st.MeasuredBulkKbps > 0 && sinceLastProbeMs >= 90000.0;
+                if (!needsWarmup && !needsBurst && !needsRefresh) continue;
+
+                st.LastProbeSentTs = nowTs;
+                ushort probeId = st.NextProbeId++;
+                if (probeId == 0) probeId = st.NextProbeId++;
+
+                if (!st.WarmupDone)
+                {
+                    long startTs = Stopwatch.GetTimestamp();
+                    byte[] frame = BuildFrame(LocalPlayerId, PacketType.BandwidthProbeChunk, w =>
+                    {
+                        w.Write(probeId);
+                        w.Write((byte)0);
+                        w.Write((byte)1);
+                        w.Write(startTs);
+                        w.Write((ushort)0);
+                    });
+                    worker.Enqueue(SendChannel.ReliableOrdered, frame);
+                }
+                else
+                {
+                    long startTs = Stopwatch.GetTimestamp();
+                    for (int i = 0; i < TcpBwProbeChunks; i++)
+                    {
+                        byte idx = (byte)i;
+                        byte[] frame = BuildFrame(LocalPlayerId, PacketType.BandwidthProbeChunk, w =>
+                        {
+                            w.Write(probeId);
+                            w.Write(idx);
+                            w.Write((byte)TcpBwProbeChunks);
+                            w.Write(startTs);
+                            w.Write((ushort)TcpBwProbePadBytes);
+                            w.Write(SharedTcpProbePad, 0, TcpBwProbePadBytes);
+                        });
+                        worker.Enqueue(SendChannel.ReliableOrdered, frame);
+                    }
+                }
+                break;
+            }
+        }
+
+        private void HandleTcpBandwidthProbeChunk(byte senderId, BinaryReader reader)
+        {
+            if (reader.BaseStream.Length - reader.BaseStream.Position < 14) return;
+            ushort probeId = reader.ReadUInt16();
+            byte idx = reader.ReadByte();
+            byte total = reader.ReadByte();
+            long senderStartTs = reader.ReadInt64();
+            ushort padLen = reader.ReadUInt16();
+            int chunkWireBytes = 14 + padLen;
+            if (padLen > 0 && reader.BaseStream.Position + padLen <= reader.BaseStream.Length)
+                reader.BaseStream.Seek(padLen, SeekOrigin.Current);
+
+            long nowTs = Stopwatch.GetTimestamp();
+            byte peerKey = senderId != 0 ? senderId : (byte)1;
+            if (!_tcpPeerBw.TryGetValue(peerKey, out var st))
+            {
+                st = new TcpPeerBwState { ConnectedTs = nowTs };
+                _tcpPeerBw[peerKey] = st;
+            }
+
+            if (st.RxProbeId != probeId || idx == 0)
+            {
+                st.RxProbeId = probeId;
+                st.RxFirstTs = nowTs;
+                st.RxLastTs = nowTs;
+                st.RxTotalBytes = chunkWireBytes;
+            }
+            else
+            {
+                st.RxLastTs = nowTs;
+                st.RxTotalBytes += chunkWireBytes;
+            }
+
+            if (idx + 1 >= total)
+            {
+                long recvSpanUs = (long)((st.RxLastTs - st.RxFirstTs) * 1000000.0 / Stopwatch.Frequency);
+                int rxBytes = st.RxTotalBytes;
+                SendToPeer(1, SendChannel.ReliableCommand, PacketType.BandwidthProbeAck, w =>
+                {
+                    w.Write(probeId);
+                    w.Write(total);
+                    w.Write(rxBytes);
+                    w.Write(recvSpanUs);
+                    w.Write(senderStartTs);
+                });
+            }
+        }
+
+        private void HandleTcpBandwidthProbeAck(byte senderId, BinaryReader reader)
+        {
+            if (!IsHost || senderId == 0) return;
+            if (reader.BaseStream.Length - reader.BaseStream.Position < 23) return;
+            ushort probeId = reader.ReadUInt16();
+            byte total = reader.ReadByte();
+            int rxBytes = reader.ReadInt32();
+            long recvSpanUs = reader.ReadInt64();
+            long senderStartTs = reader.ReadInt64();
+
+            long nowTs = Stopwatch.GetTimestamp();
+            double roundTripMs = Math.Max(0.5, (nowTs - senderStartTs) * 1000.0 / Stopwatch.Frequency);
+            if (!_tcpPeerBw.TryGetValue(senderId, out var st))
+            {
+                st = new TcpPeerBwState { ConnectedTs = nowTs };
+                _tcpPeerBw[senderId] = st;
+            }
+
+            if (total <= 1 || rxBytes < 1024)
+            {
+                st.BaseRttMs = st.BaseRttMs <= 0.0 ? roundTripMs : Math.Min(st.BaseRttMs, roundTripMs);
+                st.WarmupDone = true;
+                st.LastProbeSentTs = 0;
+                return;
+            }
+
+            double baseRtt = st.BaseRttMs > 0.0 ? st.BaseRttMs : 20.0;
+            double recvSpanMs = Math.Max(0.4, recvSpanUs / 1000.0);
+            double rttSubMs = Math.Max(0.6, roundTripMs - baseRtt * 0.90);
+            double effectiveMs = Math.Max(recvSpanMs, rttSubMs);
+            uint kbps = (uint)Math.Max(16.0, Math.Min(500000.0, (rxBytes / 1024.0) / (effectiveMs / 1000.0)));
+
+            st.MeasuredBulkKbps = st.MeasuredBulkKbps == 0
+                ? kbps
+                : (uint)(st.MeasuredBulkKbps * 0.4 + kbps * 0.6);
+
+            ResolvePeerBulkRoute(senderId, out bool useSidecar, out string bestBulk, out uint bestKbps);
+            ModLogger.Info($"[LocalTcpLoopbackTransport] Idle TCP BW probe P{senderId}: {st.MeasuredBulkKbps:N0} KB/s (baseRtt={baseRtt:F1}ms, xfer={effectiveMs:F1}ms) -> SelectedBulkPath=\"{bestBulk}\" ({bestKbps:N0} KB/s, useDirectSidecar={useSidecar})");
         }
 
         public void SyncPeers(IEnumerable<PeerInfo> peers)
@@ -1331,9 +2473,11 @@ namespace TABCoopMod.Networking
                 _peers.Add(new PeerInfo
                 {
                     PlayerId = p.PlayerId,
+                    FactionSlot = p.EffectiveFactionSlot,
                     PlayerName = p.PlayerName ?? string.Empty,
                     SteamId64 = p.SteamId64,
-                    IsReady = p.IsReady
+                    IsReady = p.IsReady,
+                    IsLocalOrPrivateLan = p.IsLocalOrPrivateLan
                 });
             }
         }
@@ -1377,6 +2521,9 @@ namespace TABCoopMod.Networking
         public void Dispose()
         {
             IsActive = false;
+            DisposeDirectSidecar();
+            _tcpPeerBw.Clear();
+            _pinnedSnapshotUseSidecar.Clear();
             try { _listener?.Stop(); } catch { }
             _listener = null;
 
@@ -1388,10 +2535,12 @@ namespace TABCoopMod.Networking
 
             foreach (var c in _clients)
             {
-                try { c.Stream?.Close(); c.Client?.Close(); } catch { }
+                try { c.Dispose(); } catch { }
             }
             _clients.Clear();
 
+            try { _hostSendWorker?.Dispose(); } catch { }
+            _hostSendWorker = null;
             try { _streamToHost?.Close(); _clientToHost?.Close(); } catch { }
             _streamToHost = null;
             _clientToHost = null;

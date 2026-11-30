@@ -35,6 +35,8 @@ namespace TABCoopMod.Sync
             public int OwnEnergyNeeded;
             public int TestExtraStorage;
             public int TestExtraWorkers;
+            public int TestExtraFood;
+            public int TestExtraEnergy;
             public int TestExtraColonists;
             public bool ShowFullMap;
             public Dictionary<ulong, int> BonusEntityTemplates = new Dictionary<ulong, int>();
@@ -49,6 +51,8 @@ namespace TABCoopMod.Sync
                     OwnEnergyNeeded = OwnEnergyNeeded,
                     TestExtraStorage = TestExtraStorage,
                     TestExtraWorkers = TestExtraWorkers,
+                    TestExtraFood = TestExtraFood,
+                    TestExtraEnergy = TestExtraEnergy,
                     TestExtraColonists = TestExtraColonists,
                     BonusEntityTemplates = new Dictionary<ulong, int>(BonusEntityTemplates),
                     OnlyOneExecutedCommands = new Dictionary<int, int>(OnlyOneExecutedCommands)
@@ -118,7 +122,7 @@ namespace TABCoopMod.Sync
         public static bool AnyAlivePlayerHasMarket()
         {
             if (!IsInitialized) return (GameBridge.ReadRawLevelEconomyState(out var s) && s.NMarkets > 0);
-            int maxP = Math.Max(1, Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount));
+            const int maxP = 3;
             for (byte p = 1; p <= maxP; p++)
             {
                 if (FactionOwnershipTracker.IsExiled(p)) continue;
@@ -155,8 +159,27 @@ namespace TABCoopMod.Sync
             var baseBonus = GameBridge.GetLevelBonusTemplatesDict() ?? new Dictionary<ulong, int>();
             var baseTechs = GameBridge.GetLevelOnlyOneCommandsDict() ?? new Dictionary<int, int>();
 
+            byte[] slots = FactionOwnershipTracker.GetParticipatingSlotsSorted();
+            byte firstSlot = (slots != null && slots.Length > 0) ? slots[0] : (byte)1;
+            var activeSlots = new HashSet<byte>();
+            if (slots != null)
+            {
+                for (int i = 0; i < slots.Length; i++)
+                    activeSlots.Add(slots[i]);
+            }
+            if (activeSlots.Count == 0)
+            {
+                for (byte p = 1; p <= count; p++)
+                    activeSlots.Add(p);
+            }
+
             for (byte p = 1; p <= 3; p++)
             {
+                if (!activeSlots.Contains(p))
+                {
+                    _factions[p] = null;
+                    continue;
+                }
                 _factions[p] = new FactionLedger
                 {
                     Economy = baseEcon,
@@ -164,8 +187,8 @@ namespace TABCoopMod.Sync
                     OwnEnergyNeeded = baseEcon.EnergyNeeded,
                     ShowFullMap = GameBridge.GetLevelStateShowFullMap(),
                     // Starter match starts with symmetric starting stock & unlocked commands;
-                    // mid-game saves with Mayor bonuses keep gifts only on P1 so bonuses aren't duplicated.
-                    BonusEntityTemplates = p == 1 ? new Dictionary<ulong, int>(baseBonus) : new Dictionary<ulong, int>(),
+                    // mid-game saves with Mayor bonuses keep gifts only on the first active slot so bonuses aren't duplicated.
+                    BonusEntityTemplates = p == firstSlot ? new Dictionary<ulong, int>(baseBonus) : new Dictionary<ulong, int>(),
                     OnlyOneExecutedCommands = new Dictionary<int, int>(baseTechs)
                 };
             }
@@ -197,10 +220,21 @@ namespace TABCoopMod.Sync
             RecalculateAllFactions();
         }
 
+        private static void EnsureSimIdleOnMainThread()
+        {
+            if (!Determinism.DeterministicSandboxPatches.IsAsyncTickInFlight)
+                return;
+            int mainId = Determinism.LockstepClock.MainThreadId;
+            int curId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            if (mainId != 0 && curId == mainId && Determinism.LockstepClock.LogicThreadId != curId)
+                Determinism.DeterministicSandboxPatches.FlushPendingAsyncTick(DXGame.Current);
+        }
+
         public static void PushContext(byte playerId)
         {
             if (!CoopSessionManager.IsMultiFactionActive || !IsInitialized)
                 return;
+            EnsureSimIdleOnMainThread();
             if (playerId < 1 || playerId > 3)
                 playerId = 1;
 
@@ -217,6 +251,9 @@ namespace TABCoopMod.Sync
         public static void PopContext()
         {
             if (!CoopSessionManager.IsMultiFactionActive || !IsInitialized || _contextStack.Count == 0)
+                return;
+            EnsureSimIdleOnMainThread();
+            if (_contextStack.Count == 0)
                 return;
 
             _contextStack.Pop();
@@ -313,16 +350,22 @@ namespace TABCoopMod.Sync
         /// production, population, storage, upkeep, and market count solely from entities they own,
         /// while preserving cross-faction enhancer building auras and optional TheSpire energy pooling.
         /// </summary>
+        [ThreadStatic]
+        internal static bool InRecalculateAll;
+
         public static void RecalculateAllFactions()
         {
             var game = DXGame.Current;
-            if (!CoopSessionManager.IsMultiFactionActive || !IsInitialized || game == null)
+            if (!CoopSessionManager.IsMultiFactionActive || !IsInitialized || InRecalculateAll || game == null)
                 return;
 
             FlushActiveOwnerFromLevelState();
             byte savedOwner = _activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3 ? _activeLevelStateOwner : GetRestingPlayerId();
 
-            // 1. Scan only Buildings, Humans, and DefensiveMachines via engine type indices instead of 128k full entities.
+            InRecalculateAll = true;
+            try
+            {
+                // 1. Scan only Buildings, Humans, and DefensiveMachines via engine type indices instead of 128k full entities.
             var allBuildings = new List<DXEntity>(128);
             var allUnits = new List<DXEntity>(128);
             var enhancers = new List<DXEntity>(16);
@@ -356,6 +399,19 @@ namespace TABCoopMod.Sync
                     enhancers.Sort(GameBridge.CompareEntitiesDeterministically);
             }
 
+            var allStructures = new List<DXEntity>(128);
+            Type tStructure = GameBridge.TypeStructure;
+            if (tStructure != null)
+            {
+                foreach (var ent in game.EntitiesOfType(tStructure))
+                {
+                    if (ent == null || ent.Disposed) continue;
+                    if (!GameBridge.IsPlayerEntity(ent) || !GameBridge.IsEntityAlive(ent) || GameBridge.IsBuildingInfected(ent))
+                        continue;
+                    allStructures.Add(ent);
+                }
+            }
+
             Type tHuman = GameBridge.TypeHuman;
             if (tHuman != null)
             {
@@ -377,9 +433,17 @@ namespace TABCoopMod.Sync
             }
             if (allUnits.Count > 1)
                 allUnits.Sort(GameBridge.CompareEntitiesDeterministically);
-            GameBridge.CallLevelStateSetEnhancerBuildings(enhancers);
-
-            int maxP = Math.Max(1, Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount));
+            const int maxP = 3;
+            var enhancersByOwner = new List<DXEntity>[4];
+            for (byte pid = 1; pid <= maxP; pid++)
+                enhancersByOwner[pid] = new List<DXEntity>(8);
+            for (int i = 0; i < enhancers.Count; i++)
+            {
+                var enh = enhancers[i];
+                byte enhOwner = FactionOwnershipTracker.ResolveOrAssignOwner(enh);
+                if (enhOwner >= 1 && enhOwner <= maxP)
+                    enhancersByOwner[enhOwner].Add(enh);
+            }
 
             float sellWood = GameBridge.GetLevelSellFactor(0);
             float sellStone = GameBridge.GetLevelSellFactor(1);
@@ -394,7 +458,35 @@ namespace TABCoopMod.Sync
                 var ledger = _factions[pid];
                 if (ledger == null) continue;
 
+                // Scope enhancer aura calculations (Market -20% FoodNeeded, Warehouse +20% Output, Bank)
+                // strictly to buildings owned by the same faction, and invalidate the cached Render_Iteration>>4
+                // enhancer stamp so simulation ticks never depend on local render FPS.
+                GameBridge.CallLevelStateSetEnhancerBuildings(enhancersByOwner[pid]);
+
                 var e = ledger.Economy;
+                if (!Patches.CommandInterceptor.InQueueAutoAdvance)
+                {
+                    int foodRes = 0, workRes = 0, engRes = 0;
+                    int woodProdRes = 0, stoneProdRes = 0, ironProdRes = 0, oilProdRes = 0;
+                    for (int i = 0; i < allStructures.Count; i++)
+                    {
+                        var st = allStructures[i];
+                        if (FactionOwnershipTracker.ResolveOrAssignOwner(st) != pid) continue;
+                        GameBridge.AccumulateStructureActiveReservations(
+                            st,
+                            ref foodRes, ref workRes, ref engRes,
+                            ref woodProdRes, ref stoneProdRes, ref ironProdRes, ref oilProdRes);
+                    }
+                    e.FoodReserved = foodRes;
+                    e.WorkersReserved = workRes;
+                    e.EnergyReserved = engRes;
+                    e.WoodProdRes = woodProdRes;
+                    e.StoneProdRes = stoneProdRes;
+                    e.IronProdRes = ironProdRes;
+                    e.OilProdRes = oilProdRes;
+                    ledger.Economy = e;
+                }
+
                 e.ResourceStorage = 0;
                 e.FoodSupply = 0;
                 e.WorkersSupply = 0;
@@ -416,19 +508,22 @@ namespace TABCoopMod.Sync
                 float goldPerColonist = 0f;
                 int numGoldAdd = 0;
 
-                // Note: while scanning this player's buildings, temporarily swap CC extras into ZXLevelState
-                // only if needed; Reading BuildingTotals directly from cached #=zXbxJzH8= avoids extra work
-                // because Building.#=z3rO8Jok=() already populated CC totals using the CC owner's extras.
+                GameBridge.SetLevelStateExtraStats(e.ExtraFood, e.ExtraWorkers, e.ExtraEnergy);
+
                 for (int i = 0; i < allBuildings.Count; i++)
                 {
                     var item = allBuildings[i];
                     if (item == null || item.Disposed || !GameBridge.IsPlayerEntity(item)) continue;
-                    if (FactionOwnershipTracker.GetOwner(item.ID) != pid) continue;
+                    if (FactionOwnershipTracker.ResolveOrAssignOwner(item) != pid) continue;
                     if (GameBridge.GetBuildingDisabledManually(item) || GameBridge.IsBuildingInfected(item)) continue;
 
                     var dp = GameBridge.GetEntityDefaultParamsBoxed(item);
                     if (dp == null) continue;
 
+                    if (GameBridge.IsCommandCenter(item))
+                        GameBridge.CallBuildingRecalculateNear(item);
+
+                    GameBridge.InvalidateBuildingEnhancerCache(item);
                     GameBridge.ReadDefaultParamsStats(dp,
                         out _, out float resGenTime, out bool convertGold,
                         out int dpCol, out int dpStorage, out int dpGoldGen, out float dpGoldPerCol,
@@ -499,6 +594,8 @@ namespace TABCoopMod.Sync
 
                 e.ResourceStorage = Math.Max(50, e.ResourceStorage + ledger.TestExtraStorage);
                 e.WorkersSupply += ledger.TestExtraWorkers;
+                e.FoodSupply += ledger.TestExtraFood;
+                e.EnergySupply += ledger.TestExtraEnergy;
                 e.Colonists += ledger.TestExtraColonists;
 
                 int armyFoodPen = 0;
@@ -507,7 +604,7 @@ namespace TABCoopMod.Sync
                 {
                     var u = allUnits[i];
                     if (u == null || u.Disposed || !GameBridge.IsPlayerEntity(u)) continue;
-                    if (FactionOwnershipTracker.GetOwner(u.ID) != pid) continue;
+                    if (FactionOwnershipTracker.ResolveOrAssignOwner(u) != pid) continue;
                     if (!GameBridge.IsEntityAlive(u)) continue;
 
                     var dp3 = GameBridge.GetEntityDefaultParamsBoxed(u);
@@ -541,6 +638,14 @@ namespace TABCoopMod.Sync
                 e.StructGold = structGoldCost;
                 e.GoldPerColonist = goldPerColonist;
                 e.GoldByCc = numGoldAdd + (int)(goldPerColonist * e.Colonists) - structGoldCost - armyGoldCost - armyFoodPen;
+                if (CoopSessionManager.DefeatRule == MultiFactionDefeatRule.AllBasesLost
+                    && !FactionOwnershipTracker.HasHealthyCommandCenterForPlayer(pid)
+                    && FactionOwnershipTracker.HasInfectedCommandCenterForPlayer(pid))
+                {
+                    // While a player's CommandCenter is infected under AllBasesLost, 8-hour base gold/tax
+                    // settlement is suspended until the CommandCenter is repaired.
+                    e.GoldByCc = 0;
+                }
                 e.GoldProd = e.GoldByCc;
                 e.MaxColonists = Math.Max(e.MaxColonists, e.Colonists);
 
@@ -569,13 +674,57 @@ namespace TABCoopMod.Sync
                 }
             }
 
-            LoadOwnerIntoLevelState(savedOwner);
+                // Restore global enhancer list & clear cache stamps so vanilla tooltips reflect global enhancers.
+                GameBridge.CallLevelStateSetEnhancerBuildings(enhancers);
+                for (int i = 0; i < allBuildings.Count; i++)
+                    GameBridge.InvalidateBuildingEnhancerCache(allBuildings[i]);
+
+                LoadOwnerIntoLevelState(savedOwner);
+            }
+            finally
+            {
+                InRecalculateAll = false;
+            }
+        }
+
+        public static bool ApplyAsyncEconDeltasForPlayer(
+            byte pid,
+            int dGold, int dWood, int dStone, int dIron, int dOil,
+            int dFoodRes, int dWorkRes, int dEngRes,
+            int dWoodProdRes, int dStoneProdRes, int dIronProdRes, int dOilProdRes)
+        {
+            if (!IsInitialized || pid < 1 || pid > 3) return false;
+            if (dGold == 0 && dWood == 0 && dStone == 0 && dIron == 0 && dOil == 0
+                && dFoodRes == 0 && dWorkRes == 0 && dEngRes == 0
+                && dWoodProdRes == 0 && dStoneProdRes == 0 && dIronProdRes == 0 && dOilProdRes == 0)
+            {
+                return false;
+            }
+
+            PushContext(pid);
+            try
+            {
+                if (dGold != 0) GameBridge.AddLevelResourceDelta("Gold", dGold);
+                if (dWood != 0) GameBridge.AddLevelResourceDelta("Wood", dWood);
+                if (dStone != 0) GameBridge.AddLevelResourceDelta("Stone", dStone);
+                if (dIron != 0) GameBridge.AddLevelResourceDelta("Iron", dIron);
+                if (dOil != 0) GameBridge.AddLevelResourceDelta("Oil", dOil);
+                GameBridge.ApplyLevelReservationDeltas(dFoodRes, dWorkRes, dEngRes, dWoodProdRes, dStoneProdRes, dIronProdRes, dOilProdRes);
+                return true;
+            }
+            finally
+            {
+                PopContext();
+            }
         }
 
         public static void Execute8HourStepForPlayer(byte pid)
         {
             if (!IsInitialized || pid < 1 || pid > 3 || FactionOwnershipTracker.IsExiled(pid))
                 return;
+
+            int desertedCount = 0;
+            string desertedSummary = null;
 
             PushContext(pid);
             try
@@ -591,8 +740,8 @@ namespace TABCoopMod.Sync
                 {
                     foreach (var h in game.EntitiesOfType(tHuman))
                     {
-                        if (h == null || h.Disposed || !GameBridge.IsPlayerEntity(h)) continue;
-                        if (FactionOwnershipTracker.GetOwner(h.ID) != pid) continue;
+                        if (h == null || h.Disposed || !GameBridge.IsPlayerEntity(h) || !GameBridge.IsEntityAlive(h)) continue;
+                        if (FactionOwnershipTracker.ResolveOrAssignOwner(h) != pid) continue;
                         var dp = GameBridge.GetEntityDefaultParamsBoxed(h);
                         if (dp == null) continue;
                         GameBridge.ReadDefaultParamsStats(dp, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _,
@@ -619,8 +768,8 @@ namespace TABCoopMod.Sync
                         var candidates = new List<(DXEntity U, int Level, int GoldCost)>();
                         foreach (var u in game.EntitiesOfType(tUnit))
                         {
-                            if (u == null || u.Disposed || !GameBridge.IsPlayerEntity(u)) continue;
-                            if (FactionOwnershipTracker.GetOwner(u.ID) != pid) continue;
+                            if (u == null || u.Disposed || !GameBridge.IsPlayerEntity(u) || !GameBridge.IsEntityAlive(u)) continue;
+                            if (FactionOwnershipTracker.ResolveOrAssignOwner(u) != pid) continue;
                             if (GameBridge.HasInsideBuildingComponent(u)) continue;
                             var dp = GameBridge.GetEntityDefaultParamsBoxed(u);
                             if (dp == null) continue;
@@ -633,12 +782,27 @@ namespace TABCoopMod.Sync
                             int c = a.Level.CompareTo(b.Level);
                             return c != 0 ? c : a.U.ID.CompareTo(b.U.ID);
                         });
+                        var byType = new Dictionary<Type, int>();
                         for (int i = 0; i < candidates.Count && deficit > 0; i++)
                         {
                             if (deficit < candidates[i].GoldCost) break;
+                            Type ut = candidates[i].U.GetType();
                             candidates[i].U.Dispose();
+                            desertedCount++;
+                            byType.TryGetValue(ut, out int curCnt);
+                            byType[ut] = curCnt + 1;
                             e.Gold = Math.Min(e.ResourceStorage * 40, e.Gold + candidates[i].GoldCost);
                             deficit -= candidates[i].GoldCost;
+                        }
+                        if (desertedCount > 0 && pid == Patches.CommandInterceptor.LocalPlayerId)
+                        {
+                            var sb = new System.Text.StringBuilder();
+                            foreach (var kv in byType)
+                            {
+                                if (sb.Length > 0) sb.Append(", ");
+                                sb.Append(GameBridge.GetEntityTemplateDisplayName(kv.Key)).Append(" x").Append(kv.Value);
+                            }
+                            desertedSummary = sb.ToString();
                         }
                     }
                 }
@@ -655,6 +819,18 @@ namespace TABCoopMod.Sync
             {
                 PopContext();
             }
+
+            if (desertedCount > 0)
+            {
+                RecalculateAllFactions();
+                if (!string.IsNullOrEmpty(desertedSummary))
+                {
+                    Commands.CommandExecutor.ShowBannerOutsideDet(
+                        $"Negative Gold! Units deserted: {desertedSummary}",
+                        System.Drawing.Color.OrangeRed,
+                        3500);
+                }
+            }
         }
 
         /// <summary>
@@ -665,11 +841,11 @@ namespace TABCoopMod.Sync
         {
             if (gold <= 0 || !IsInitialized) return;
             FlushActiveOwnerFromLevelState();
-            int maxP = Math.Max(1, Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount));
+            const int maxP = 3;
             var alive = new List<byte>(3);
             for (byte p = 1; p <= maxP; p++)
             {
-                if (!FactionOwnershipTracker.IsExiled(p) && _factions[p] != null)
+                if (!FactionOwnershipTracker.IsExiled(p) && FactionOwnershipTracker.IsSlotParticipating(p) && _factions[p] != null)
                     alive.Add(p);
             }
             if (alive.Count == 0) return;
@@ -771,7 +947,7 @@ namespace TABCoopMod.Sync
             }
         }
 
-        public static void AdjustResourcesForTesting(byte pid, int gold, int wood, int stone, int iron, int oil, int extraStorage = 0, int extraWorkers = 0, int extraColonists = 0)
+        public static void AdjustResourcesForTesting(byte pid, int gold, int wood, int stone, int iron, int oil, int extraStorage = 0, int extraWorkers = 0, int extraColonists = 0, int extraFood = 0, int extraEnergy = 0)
         {
             if (!IsInitialized || pid < 1 || pid > 3) return;
             FlushActiveOwnerFromLevelState();
@@ -787,6 +963,16 @@ namespace TABCoopMod.Sync
                 {
                     l.TestExtraWorkers = Math.Max(0, l.TestExtraWorkers + extraWorkers);
                     l.Economy.WorkersSupply += extraWorkers;
+                }
+                if (extraFood != 0)
+                {
+                    l.TestExtraFood = Math.Max(0, l.TestExtraFood + extraFood);
+                    l.Economy.FoodSupply += extraFood;
+                }
+                if (extraEnergy != 0)
+                {
+                    l.TestExtraEnergy = Math.Max(0, l.TestExtraEnergy + extraEnergy);
+                    l.Economy.EnergySupply += extraEnergy;
                 }
                 if (extraColonists != 0)
                 {
@@ -814,7 +1000,7 @@ namespace TABCoopMod.Sync
         {
             if (commandId == 0 || !IsInitialized) return;
             FlushActiveOwnerFromLevelState();
-            int maxP = Math.Max(1, Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount));
+            const int maxP = 3;
             for (byte p = 1; p <= maxP; p++)
             {
                 if (FactionOwnershipTracker.IsExiled(p)) continue;
@@ -890,7 +1076,7 @@ namespace TABCoopMod.Sync
                 w.Write(e.Colonists); w.Write(e.GoldByCc); w.Write(e.TotalStock);
                 w.Write(e.WoodProd); w.Write(e.StoneProd); w.Write(e.IronProd); w.Write(e.OilProd); w.Write(e.GoldProd);
                 w.Write(e.NMarkets); w.Write(e.MaxGoldExport); w.Write(e.ArmyGold); w.Write(e.ArmyFoodPen); w.Write(e.StructGold); w.Write(e.GoldPerColonist);
-                w.Write(l.OwnEnergySupply); w.Write(l.OwnEnergyNeeded); w.Write(l.TestExtraStorage); w.Write(l.TestExtraWorkers); w.Write(l.ShowFullMap);
+                w.Write(l.OwnEnergySupply); w.Write(l.OwnEnergyNeeded); w.Write(l.TestExtraStorage); w.Write(l.TestExtraWorkers); w.Write(l.TestExtraFood); w.Write(l.TestExtraEnergy); w.Write(l.ShowFullMap);
 
                 w.Write(l.BonusEntityTemplates.Count);
                 foreach (var kv in l.BonusEntityTemplates.OrderBy(k => k.Key))
@@ -933,6 +1119,8 @@ namespace TABCoopMod.Sync
                 l.OwnEnergySupply = r.ReadInt32(); l.OwnEnergyNeeded = r.ReadInt32();
                 l.TestExtraStorage = r.ReadInt32();
                 l.TestExtraWorkers = r.ReadInt32();
+                l.TestExtraFood = r.ReadInt32();
+                l.TestExtraEnergy = r.ReadInt32();
                 l.ShowFullMap = r.ReadBoolean();
                 l.Economy = e;
 
@@ -956,9 +1144,10 @@ namespace TABCoopMod.Sync
             ulong h = 0x517CC1B727220A95UL;
             h = Mix(h, ZeroTransferFeeActive ? 1UL : 0UL);
             h = Mix(h, SharedEnergyGridActive ? 1UL : 0UL);
-            int maxP = Math.Max(1, Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount));
+            const int maxP = 3;
             for (byte p = 1; p <= maxP; p++)
             {
+                if (!FactionOwnershipTracker.IsSlotParticipating(p)) continue;
                 var l = _factions[p];
                 if (l == null) continue;
                 var e = l.Economy;
@@ -974,6 +1163,13 @@ namespace TABCoopMod.Sync
                 h = Mix(h, (uint)e.WorkersNeeded);
                 h = Mix(h, (uint)e.EnergySupply);
                 h = Mix(h, (uint)e.EnergyNeeded);
+                h = Mix(h, (uint)e.FoodReserved);
+                h = Mix(h, (uint)e.WorkersReserved);
+                h = Mix(h, (uint)e.EnergyReserved);
+                h = Mix(h, (uint)e.WoodProdRes);
+                h = Mix(h, (uint)e.StoneProdRes);
+                h = Mix(h, (uint)e.IronProdRes);
+                h = Mix(h, (uint)e.OilProdRes);
                 h = Mix(h, (uint)e.NMarkets);
                 h = Mix(h, (uint)l.OnlyOneExecutedCommands.Count);
                 h = Mix(h, (uint)l.BonusEntityTemplates.Count);
